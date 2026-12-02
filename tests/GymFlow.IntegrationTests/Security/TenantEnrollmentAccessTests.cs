@@ -610,6 +610,7 @@ public partial class TenantEnrollmentAccessTests
         public Guid LegacyGym { get; } = Guid.NewGuid();
         public string EnabledFlag { get; init; } = "true";
         public string EnabledTimeZone { get; init; } = "UTC";
+        public TimeProvider? ClockOverride { get; init; }
         public bool EnablePlatform { get; init; }
         public Guid? RequiredMaintenanceGymAtStartup { get; init; }
         public IGymErpPolicy? ErpPolicyOverride { get; init; }
@@ -675,6 +676,11 @@ public partial class TenantEnrollmentAccessTests
             builder.ConfigureServices(services =>
             {
                 services.AddDataProtection().UseEphemeralDataProtectionProvider();
+                if (ClockOverride is { } clock)
+                {
+                    services.RemoveAll<TimeProvider>();
+                    services.AddSingleton(clock);
+                }
                 if (ErpPolicyOverride is not null)
                 {
                     services.RemoveAll<IGymErpPolicy>();
@@ -841,6 +847,21 @@ public partial class TenantEnrollmentAccessTests
 
         private sealed class VerifyDisposablePostgresConnectionInterceptor : DbConnectionInterceptor
         {
+            public override InterceptionResult ConnectionOpening(
+                DbConnection connection, ConnectionEventData eventData, InterceptionResult result)
+            {
+                PrepareConnection(connection);
+                return result;
+            }
+
+            public override ValueTask<InterceptionResult> ConnectionOpeningAsync(
+                DbConnection connection, ConnectionEventData eventData, InterceptionResult result,
+                CancellationToken cancellationToken = default)
+            {
+                PrepareConnection(connection);
+                return ValueTask.FromResult(result);
+            }
+
             public override void ConnectionOpened(DbConnection connection, ConnectionEndEventData eventData) =>
                 VerifyConnectionAsync(connection).GetAwaiter().GetResult();
 
@@ -848,6 +869,14 @@ public partial class TenantEnrollmentAccessTests
                 DbConnection connection,
                 ConnectionEndEventData eventData,
                 CancellationToken cancellationToken = default) => VerifyConnectionAsync(connection);
+
+            private static void PrepareConnection(DbConnection connection)
+            {
+                if (connection is not NpgsqlConnection postgresConnection)
+                    throw new InvalidOperationException("The PostgreSQL test context opened an unexpected connection type.");
+
+                DisposablePostgresCluster.PrepareOwnedConnectionForOpen(postgresConnection);
+            }
 
             private static Task VerifyConnectionAsync(DbConnection connection)
             {

@@ -28,6 +28,8 @@ public class ChargeResponse
 
     public ChargeOrigin Origin { get; set; }
 
+    public PaymentOrigin PaymentOrigin { get; set; }
+
     public ChargeVerificationStatus VerificationStatus { get; set; }
 
     public DateTime? PaidAt { get; set; }

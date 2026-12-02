@@ -63,6 +63,13 @@ public class StudentLifecycleService
                 enrollment.EndDate > today)
             .Select(enrollment => enrollment.StudentId)
             .ToHashSet();
+        var studentsWithFuturePaidEnrollment = enrollments
+            .Where(enrollment =>
+                enrollment.Status == EnrollmentStatus.Active &&
+                enrollment.StartDate > today &&
+                enrollment.EndDate > enrollment.StartDate)
+            .Select(enrollment => enrollment.StudentId)
+            .ToHashSet();
 
         var now = DateTime.UtcNow;
         var hasChanges = false;
@@ -136,7 +143,8 @@ public class StudentLifecycleService
                 today.DayNumber -
                 student.NoValidEnrollmentSince.Value.DayNumber;
 
-            if (daysWithoutValidEnrollment >= 90)
+            if (daysWithoutValidEnrollment >= 90 &&
+                !studentsWithFuturePaidEnrollment.Contains(student.Id))
             {
                 student.IsActive = false;
 

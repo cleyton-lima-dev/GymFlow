@@ -40,7 +40,8 @@ public sealed class ReportRepository(AppDbContext db) : IReportRepository
         EnrollmentStatus.PendingPayment => "Pagamento pendente",
         _ => "Sem matrícula"
     };
-    private static string ChargeLabel(ChargeStatus status, DateOnly due, DateOnly today) => status switch
+    private static string ChargeLabel(ChargeStatus status, ChargeVerificationStatus verification, DateOnly due, DateOnly today) =>
+        verification == ChargeVerificationStatus.Unverified ? "Financeiro não verificado" : status switch
     {
         ChargeStatus.Pending when due < today => "Vencida",
         ChargeStatus.Pending => "Pendente",
@@ -139,35 +140,39 @@ public sealed class ReportRepository(AppDbContext db) : IReportRepository
         var source = db.Charges.AsNoTracking().Where(x => x.Enrollment.Student.GymId == gym && x.Enrollment.Plan.GymId == gym);
         var paidView = q.View is "payments" or "revenue";
         source = paidView
-            ? source.Where(x => x.Status == ChargeStatus.Paid && x.PaidAt >= c.FromUtc && x.PaidAt < c.UntilUtc)
+            ? source.Where(x => x.VerificationStatus == ChargeVerificationStatus.Verified && x.Status == ChargeStatus.Paid && x.PaidAt >= c.FromUtc && x.PaidAt < c.UntilUtc)
             : source.Where(x => x.DueDate >= q.FromDate && x.DueDate <= q.ToDate);
-        if (q.View == "overdue") source = source.Where(x => x.Status == ChargeStatus.Overdue || x.Status == ChargeStatus.Pending && x.DueDate < c.Today);
+        if (q.View == "overdue") source = source.Where(x => x.VerificationStatus == ChargeVerificationStatus.Verified &&
+            (x.Status == ChargeStatus.Overdue || x.Status == ChargeStatus.Pending && x.DueDate < c.Today));
         if (q.StudentId.HasValue) source = source.Where(x => x.Enrollment.StudentId == q.StudentId);
         if (q.Search != null) { var search = q.Search.ToLower(); source = source.Where(x => x.Enrollment.Student.Name.ToLower().Contains(search)); }
         source = q.Status switch
         {
-            "pending" => source.Where(x => x.Status == ChargeStatus.Pending && x.DueDate >= c.Today),
-            "overdue" => source.Where(x => x.Status == ChargeStatus.Overdue || x.Status == ChargeStatus.Pending && x.DueDate < c.Today),
-            "paid" => source.Where(x => x.Status == ChargeStatus.Paid),
+            "pending" => source.Where(x => x.VerificationStatus == ChargeVerificationStatus.Verified && x.Status == ChargeStatus.Pending && x.DueDate >= c.Today),
+            "overdue" => source.Where(x => x.VerificationStatus == ChargeVerificationStatus.Verified &&
+                (x.Status == ChargeStatus.Overdue || x.Status == ChargeStatus.Pending && x.DueDate < c.Today)),
+            "paid" => source.Where(x => x.VerificationStatus == ChargeVerificationStatus.Verified && x.Status == ChargeStatus.Paid),
             "cancelled" => source.Where(x => x.Status == ChargeStatus.Cancelled),
+            "unverified" => source.Where(x => x.VerificationStatus == ChargeVerificationStatus.Unverified),
             _ => source
         };
         var count = await Count(source, export, token);
         var totals = await source.GroupBy(_ => 1).Select(g => new
         {
-            Net = g.Sum(x => x.Status != ChargeStatus.Cancelled ? x.Amount - x.DiscountAmount : 0m),
-            Received = g.Sum(x => x.Status == ChargeStatus.Paid && x.PaymentOrigin == PaymentOrigin.Avelri ? x.PaidAmount ?? 0m : 0m),
-            Overdue = g.Sum(x => x.Status == ChargeStatus.Overdue || x.Status == ChargeStatus.Pending && x.DueDate < c.Today ? x.Amount - x.DiscountAmount : 0m)
+            Net = g.Sum(x => x.VerificationStatus == ChargeVerificationStatus.Verified && x.Status != ChargeStatus.Cancelled ? x.Amount - x.DiscountAmount : 0m),
+            Received = g.Sum(x => x.VerificationStatus == ChargeVerificationStatus.Verified && x.Status == ChargeStatus.Paid && x.PaymentOrigin == PaymentOrigin.Avelri ? x.PaidAmount ?? 0m : 0m),
+            Overdue = g.Sum(x => x.VerificationStatus == ChargeVerificationStatus.Verified &&
+                (x.Status == ChargeStatus.Overdue || x.Status == ChargeStatus.Pending && x.DueDate < c.Today) ? x.Amount - x.DiscountAmount : 0m)
         }).SingleOrDefaultAsync(token);
         var ordered = paidView ? source.OrderBy(x => x.PaidAt).ThenBy(x => x.Id) : source.OrderBy(x => x.DueDate).ThenBy(x => x.Id);
         var rows = await Window(ordered.Select(x => new
-        { x.Id, x.Enrollment.Student.Name, x.Enrollment.PlanName, x.Amount, x.DiscountAmount, x.PaidAmount, x.PaymentMethod, x.DueDate, x.Status, x.PaidAt }), q, export).ToListAsync(token);
+        { x.Id, x.Enrollment.Student.Name, x.Enrollment.PlanName, x.Amount, x.DiscountAmount, x.PaidAmount, x.PaymentMethod, x.DueDate, x.Status, x.VerificationStatus, x.PaidAt }), q, export).ToListAsync(token);
         return Result(q.View switch { "payments" => "Pagamentos", "revenue" => "Receita recebida", "overdue" => "Inadimplência", _ => "Cobranças" },
-            paidView ? "Período aplicado ao pagamento efetivo, no fuso da academia. Receita = PaidAmount de cobranças pagas."
-                : "Período aplicado ao vencimento. Total líquido exclui canceladas; valores recebidos são das cobranças selecionadas, mesmo se pagos em outro período.", q, c,
+            paidView ? "Período aplicado ao pagamento efetivo, no fuso da academia. Receita = PaidAmount de cobranças verificadas e pagas."
+                : "Período aplicado ao vencimento. Total líquido exclui canceladas e financeiro não verificado; valores recebidos são das cobranças verificadas selecionadas, mesmo se pagos em outro período.", q, c,
             ["ID cobrança", "Aluno", "Plano", "Valor (R$)", "Desconto (R$)", "Líquido (R$)", "Pago (R$)", "Vencimento", "Situação", $"Pagamento local ({c.Zone.Id})", "Forma"],
             rows.Select(x => new[] { x.Id.ToString(), x.Name, x.PlanName, Money(x.Amount), Money(x.DiscountAmount), Money(x.Amount - x.DiscountAmount),
-                x.PaidAmount.HasValue ? Money(x.PaidAmount.Value) : "", Date(x.DueDate), ChargeLabel(x.Status, x.DueDate, c.Today), Instant(x.PaidAt, c),
+                x.PaidAmount.HasValue ? Money(x.PaidAmount.Value) : "", Date(x.DueDate), ChargeLabel(x.Status, x.VerificationStatus, x.DueDate, c.Today), Instant(x.PaidAt, c),
                 x.PaymentMethod switch { PaymentMethod.Pix => "Pix", PaymentMethod.Card => "Cartão", PaymentMethod.Cash => "Dinheiro", PaymentMethod.Other => "Outro", _ => "" } }).ToList(), count, export,
             new() { ["Registros"] = count.ToString(), ["Líquido não cancelado (R$)"] = Money(totals?.Net ?? 0),
                 ["Recebido das cobranças selecionadas (R$)"] = Money(totals?.Received ?? 0), ["Vencido (R$)"] = Money(totals?.Overdue ?? 0) });

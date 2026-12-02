@@ -55,9 +55,11 @@ public class ChargeService
                 DueDate = charge.DueDate,
                 Status = GetEffectiveStatus(
                         charge.Status,
+                        charge.VerificationStatus,
                         charge.DueDate,
                         today),
                 Origin = charge.Origin,
+                PaymentOrigin = charge.PaymentOrigin,
                 VerificationStatus = charge.VerificationStatus,
                 PaidAt = charge.PaidAt,
                 CreatedAt = charge.CreatedAt,
@@ -77,7 +79,8 @@ public class ChargeService
 
         if (charge is null ||
             charge.Status == ChargeStatus.Paid ||
-            charge.Status == ChargeStatus.Cancelled)
+            charge.Status == ChargeStatus.Cancelled ||
+            charge.VerificationStatus == ChargeVerificationStatus.Unverified)
         {
             return false;
         }
@@ -114,15 +117,17 @@ public class ChargeService
         charge.PaidAt = paidAtUtc;
         charge.UpdatedAt = now;
 
-        charge.Enrollment.Status = EnrollmentStatus.Active;
-        charge.Enrollment.UpdatedAt = PostgresConcurrencyTimestamp.Next(
-            now,
-            charge.Enrollment.UpdatedAt);
-
         var timeZone = _gymTimeZoneProvider.GetTimeZone(gymId);
 
         var today = DateOnly.FromDateTime(
             TimeZoneInfo.ConvertTimeFromUtc(now, timeZone));
+
+        charge.Enrollment.Status = charge.Enrollment.EndDate <= today
+            ? EnrollmentStatus.Expired
+            : EnrollmentStatus.Active;
+        charge.Enrollment.UpdatedAt = PostgresConcurrencyTimestamp.Next(
+            now,
+            charge.Enrollment.UpdatedAt);
 
         var student = charge.Enrollment.Student;
 
@@ -172,10 +177,12 @@ public class ChargeService
 
     private static ChargeStatus GetEffectiveStatus(
     ChargeStatus status,
+    ChargeVerificationStatus verificationStatus,
     DateOnly dueDate,
     DateOnly today)
     {
-        if (status == ChargeStatus.Pending &&
+        if (verificationStatus == ChargeVerificationStatus.Verified &&
+            status == ChargeStatus.Pending &&
             dueDate < today)
         {
             return ChargeStatus.Overdue;

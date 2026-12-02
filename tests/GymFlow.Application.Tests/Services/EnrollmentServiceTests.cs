@@ -1225,8 +1225,11 @@ public class EnrollmentServiceTests
             .StageAsync(Arg.Any<FinancialAuditLog>());
     }
 
-    [Fact]
-    public async Task GetStudentFinancialHistoryAsync_WhenStudentExists_ShouldReturnFinancialHistory()
+    [Theory]
+    [InlineData(ChargeVerificationStatus.Verified, ChargeStatus.Overdue)]
+    [InlineData(ChargeVerificationStatus.Unverified, ChargeStatus.Pending)]
+    public async Task GetStudentFinancialHistoryAsync_RespectsVerificationBeforeClassifyingPastDue(
+        ChargeVerificationStatus verificationStatus, ChargeStatus expectedChargeStatus)
     {
         var gymId = Guid.NewGuid();
         var studentId = Guid.NewGuid();
@@ -1266,6 +1269,9 @@ public class EnrollmentServiceTests
             DiscountAmount = 0m,
             DueDate = today.AddDays(-10),
             Status = ChargeStatus.Pending,
+            VerificationStatus = verificationStatus,
+            Origin = ChargeOrigin.Migration,
+            PaymentOrigin = PaymentOrigin.None,
             CreatedAt = enrollment.CreatedAt,
             Enrollment = enrollment
         };
@@ -1320,9 +1326,11 @@ public class EnrollmentServiceTests
             enrollment.Charge.Id,
             item.ChargeId);
 
-        Assert.Equal(
-            ChargeStatus.Overdue,
-            item.ChargeStatus);
+        Assert.Equal(expectedChargeStatus, item.ChargeStatus);
+        Assert.Equal(verificationStatus, item.VerificationStatus);
+        Assert.Equal(PaymentOrigin.None, item.PaymentOrigin);
+        Assert.Null(item.PaidAt);
+        Assert.Equal(ChargeStatus.Pending, enrollment.Charge.Status);
     }
 
     [Fact]

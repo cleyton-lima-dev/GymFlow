@@ -159,8 +159,12 @@ public class StudentLifecycleServiceTests
             .TrySaveLifecycleChangesAsync();
     }
 
-    [Fact]
-    public async Task ProcessAsync_WhenStudentHas90DaysWithoutValidEnrollment_ShouldArchive()
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData(EnrollmentStatus.PendingPayment, true)]
+    [InlineData(EnrollmentStatus.Active, false)]
+    public async Task ProcessAsync_WhenStudentHas90DaysWithoutValidEnrollment_ShouldArchiveUnlessFutureCycleIsPaid(
+        EnrollmentStatus? futureStatus, bool shouldArchive)
     {
         var gymId = Guid.NewGuid();
 
@@ -188,6 +192,7 @@ public class StudentLifecycleServiceTests
             Id = Guid.NewGuid(),
             UserId = user.Id,
             User = user,
+            IsActive = false,
             NoValidEnrollmentSince = today.AddDays(-90),
             InactivationReason =
                 StudentInactivationReason.NoValidEnrollment,
@@ -206,7 +211,15 @@ public class StudentLifecycleServiceTests
             .GetByStudentIdsAsync(
                 Arg.Any<IReadOnlyCollection<Guid>>(),
                 gymId)
-            .Returns(new List<Enrollment>());
+            .Returns(futureStatus is { } status
+                ? [new Enrollment
+                {
+                    StudentId = student.Id,
+                    Status = status,
+                    StartDate = today.AddDays(1),
+                    EndDate = today.AddDays(31)
+                }]
+                : []);
 
         var service = new StudentLifecycleService(
             studentRepository,
@@ -217,10 +230,12 @@ public class StudentLifecycleServiceTests
         await service.ProcessAsync(gymId);
 
         Assert.False(student.User.IsActive);
-        Assert.NotNull(student.ArchivedAt);
+        Assert.Equal(shouldArchive, student.ArchivedAt.HasValue);
+        Assert.False(student.IsActive);
+        Assert.Equal(StudentInactivationReason.NoValidEnrollment, student.InactivationReason);
 
         await studentRepository
-            .Received(1)
+            .Received(shouldArchive ? 1 : 0)
             .TrySaveLifecycleChangesAsync();
     }
 

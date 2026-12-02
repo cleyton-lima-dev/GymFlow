@@ -13,7 +13,7 @@ public sealed class ReportService(IReportRepository repository, IGymTimeZoneProv
     private static readonly Dictionary<string, string[]> Statuses = new()
     {
         ["students"] = ["active", "inactive", "archived"],
-        ["financial"] = ["pending", "overdue", "paid", "cancelled"],
+        ["financial"] = ["pending", "overdue", "paid", "cancelled", "unverified"],
         ["enrollments"] = ["active", "future", "expired", "pending-payment", "cancelled"],
         ["attendance"] = ["manual", "physical"],
         ["access-events"] = ["allowed", "denied"]

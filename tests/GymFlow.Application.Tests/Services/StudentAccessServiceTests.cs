@@ -63,6 +63,58 @@ public class StudentAccessServiceTests
         await _studentRepository.Received(1).GetByUserIdAndGymIdAsync(userId, legacyGym);
     }
 
+    [Fact]
+    public async Task CanAccessApplicationAsync_TemporaryTenantOverride_AllowsWithoutEnrollmentOnlyForConfiguredTenant()
+    {
+        var temporaryGym = Guid.NewGuid();
+        var otherErpGym = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+        _erpPolicy.IsEnabled(temporaryGym).Returns(true);
+        _erpPolicy.IsEnabled(otherErpGym).Returns(true);
+        _erpPolicy.AllowsStudentAppAccessWithoutValidEnrollment(temporaryGym).Returns(true);
+        _studentRepository.GetByUserIdAndGymIdAsync(userId, temporaryGym).Returns(new Student
+        {
+            Id = Guid.NewGuid(), IsActive = true, AppAccessEnabled = true,
+            User = new User { IsActive = true }
+        });
+        _studentRepository.GetByUserIdAndGymIdAsync(userId, otherErpGym).Returns(new Student
+        {
+            Id = Guid.NewGuid(), IsActive = true, AppAccessEnabled = true,
+            User = new User { IsActive = true }
+        });
+        _gymTimeZoneProvider.GetTimeZone(otherErpGym).Returns(TimeZoneInfo.Utc);
+
+        Assert.True(await _service.CanAccessApplicationAsync(userId, temporaryGym));
+        Assert.False(await _service.CanAccessApplicationAsync(userId, otherErpGym));
+        await _enrollmentRepository.Received(1).GetActiveByStudentAsync(
+            Arg.Any<Guid>(), otherErpGym, Arg.Any<DateOnly>());
+        _erpPolicy.Received(1).AllowsStudentAppAccessWithoutValidEnrollment(temporaryGym);
+        _erpPolicy.Received(1).AllowsStudentAppAccessWithoutValidEnrollment(otherErpGym);
+    }
+
+    [Theory]
+    [InlineData(false, true, false, true)]
+    [InlineData(true, false, false, true)]
+    [InlineData(true, true, true, true)]
+    [InlineData(true, true, false, false)]
+    public async Task CanAccessApplicationAsync_TemporaryOverrideStillRequiresValidStudentAndUser(
+        bool studentActive, bool appAccessEnabled, bool archived, bool userActive)
+    {
+        var gymId = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+        _erpPolicy.IsEnabled(gymId).Returns(true);
+        _erpPolicy.AllowsStudentAppAccessWithoutValidEnrollment(gymId).Returns(true);
+        _studentRepository.GetByUserIdAndGymIdAsync(userId, gymId).Returns(new Student
+        {
+            Id = Guid.NewGuid(), IsActive = studentActive, AppAccessEnabled = appAccessEnabled,
+            ArchivedAt = archived ? DateTime.UtcNow : null,
+            User = new User { IsActive = userActive }
+        });
+
+        Assert.False(await _service.CanAccessApplicationAsync(userId, gymId));
+        Assert.Empty(_enrollmentRepository.ReceivedCalls());
+    }
+
     [Theory]
     [InlineData(false, true)]
     [InlineData(true, false)]

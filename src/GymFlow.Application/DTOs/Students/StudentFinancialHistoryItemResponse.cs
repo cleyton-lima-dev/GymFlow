@@ -32,6 +32,10 @@ public class StudentFinancialHistoryItemResponse
 
     public ChargeStatus? ChargeStatus { get; set; }
 
+    public ChargeVerificationStatus? VerificationStatus { get; set; }
+
+    public PaymentOrigin? PaymentOrigin { get; set; }
+
     public DateTime? PaidAt { get; set; }
 
     public DateTime CreatedAt { get; set; }

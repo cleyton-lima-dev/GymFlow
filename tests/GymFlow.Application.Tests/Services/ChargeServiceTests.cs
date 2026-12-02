@@ -122,6 +122,7 @@ public class ChargeServiceTests
 
         Assert.True(result);
         Assert.Equal(ChargeStatus.Paid, charge.Status);
+        Assert.Equal(PaymentOrigin.Avelri, charge.PaymentOrigin);
         Assert.NotNull(charge.PaidAt);
         Assert.Equal(150m, charge.PaidAmount);
         Assert.Equal(0m, charge.DiscountAmount);
@@ -231,6 +232,87 @@ public class ChargeServiceTests
             StudentInactivationReason.NoValidEnrollment,
             student.InactivationReason);
         Assert.NotNull(student.InactivatedAt);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(0)]
+    public async Task ConfirmPaymentAsync_WhenEnrollmentEnded_ShouldKeepPaymentAndExpireEnrollment(int endDateOffset)
+    {
+        var gymId = Guid.NewGuid();
+        var chargeId = Guid.NewGuid();
+        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        var student = new Student
+        {
+            Id = Guid.NewGuid(),
+            GymId = gymId,
+            NoValidEnrollmentSince = today.AddDays(-5),
+            InactivationReason = StudentInactivationReason.NoValidEnrollment,
+            InactivatedAt = DateTime.UtcNow.AddDays(-5)
+        };
+        var enrollment = new Enrollment
+        {
+            Id = Guid.NewGuid(),
+            StudentId = student.Id,
+            StartDate = today.AddDays(-30),
+            EndDate = today.AddDays(endDateOffset),
+            Status = EnrollmentStatus.PendingPayment,
+            Student = student
+        };
+        var charge = new Charge
+        {
+            Id = chargeId,
+            EnrollmentId = enrollment.Id,
+            Amount = 150m,
+            Status = ChargeStatus.Pending,
+            Enrollment = enrollment
+        };
+        _chargeRepository.GetByIdAsync(chargeId, gymId).Returns(charge);
+        _gymTimeZoneProvider.GetTimeZone(gymId).Returns(TimeZoneInfo.Utc);
+
+        var result = await _service.ConfirmPaymentAsync(
+            gymId, Guid.NewGuid(), chargeId, CreateValidPaymentRequest(150m));
+
+        Assert.True(result);
+        Assert.Equal(ChargeStatus.Paid, charge.Status);
+        Assert.Equal(PaymentOrigin.Avelri, charge.PaymentOrigin);
+        Assert.Equal(EnrollmentStatus.Expired, enrollment.Status);
+        Assert.NotNull(enrollment.UpdatedAt);
+        Assert.Equal(StudentInactivationReason.NoValidEnrollment, student.InactivationReason);
+        Assert.NotNull(student.NoValidEnrollmentSince);
+        Assert.NotNull(student.InactivatedAt);
+        await _chargeRepository.Received(1).UpdateAsync(charge);
+        await _financialAuditRepository.Received(1).StageAsync(
+            Arg.Is<FinancialAuditLog>(audit => audit.GymId == gymId &&
+                audit.EntityId == chargeId && audit.Action == FinancialAuditAction.PaymentConfirmed));
+    }
+
+    [Fact]
+    public async Task ConfirmPaymentAsync_WhenChargeBelongsToAnotherGym_ShouldNotChangeIt()
+    {
+        var ownGymId = Guid.NewGuid();
+        var otherGymId = Guid.NewGuid();
+        var chargeId = Guid.NewGuid();
+        var foreignCharge = new Charge
+        {
+            Id = chargeId,
+            Amount = 150m,
+            Status = ChargeStatus.Pending,
+            Enrollment = new Enrollment
+            {
+                Student = new Student { GymId = otherGymId }
+            }
+        };
+        _chargeRepository.GetByIdAsync(chargeId, otherGymId).Returns(foreignCharge);
+
+        var result = await _service.ConfirmPaymentAsync(
+            ownGymId, Guid.NewGuid(), chargeId, CreateValidPaymentRequest(150m));
+
+        Assert.False(result);
+        Assert.Equal(ChargeStatus.Pending, foreignCharge.Status);
+        await _chargeRepository.Received(1).GetByIdAsync(chargeId, ownGymId);
+        await _chargeRepository.DidNotReceive().UpdateAsync(Arg.Any<Charge>());
+        await _financialAuditRepository.DidNotReceive().StageAsync(Arg.Any<FinancialAuditLog>());
     }
 
     [Fact]
@@ -405,6 +487,47 @@ public class ChargeServiceTests
         Assert.Equal(
             ChargeStatus.Overdue,
             result[0].Status);
+    }
+
+    [Fact]
+    public async Task UnverifiedMigrationCharge_RemainsPendingAfterDueDate_AndCannotBeConfirmedAsNewPayment()
+    {
+        var gymId = Guid.NewGuid();
+        var chargeId = Guid.NewGuid();
+        var student = new Student { Id = Guid.NewGuid(), GymId = gymId, Name = "Synthetic" };
+        var enrollment = new Enrollment
+        {
+            Id = Guid.NewGuid(), StudentId = student.Id, Student = student,
+            PlanName = "Synthetic", Status = EnrollmentStatus.Expired,
+            StartDate = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-30),
+            EndDate = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-1)
+        };
+        var charge = new Charge
+        {
+            Id = chargeId, EnrollmentId = enrollment.Id, Enrollment = enrollment,
+            Amount = 90m, DueDate = enrollment.EndDate,
+            Status = ChargeStatus.Pending, Origin = ChargeOrigin.Migration,
+            PaymentOrigin = PaymentOrigin.None,
+            VerificationStatus = ChargeVerificationStatus.Unverified
+        };
+        _chargeRepository.GetByGymAsync(gymId).Returns([charge]);
+        _chargeRepository.GetByIdAsync(chargeId, gymId).Returns(charge);
+        _gymTimeZoneProvider.GetTimeZone(gymId).Returns(TimeZoneInfo.Utc);
+
+        var listed = Assert.Single(await _service.ListAsync(gymId));
+        Assert.Equal(ChargeStatus.Pending, listed.Status);
+        Assert.Equal(ChargeVerificationStatus.Unverified, listed.VerificationStatus);
+        Assert.Equal(ChargeOrigin.Migration, listed.Origin);
+        Assert.Equal(PaymentOrigin.None, listed.PaymentOrigin);
+        Assert.False(await _service.ConfirmPaymentAsync(gymId, Guid.NewGuid(), chargeId,
+            CreateValidPaymentRequest(90m)));
+
+        Assert.Equal(ChargeStatus.Pending, charge.Status);
+        Assert.Equal(EnrollmentStatus.Expired, enrollment.Status);
+        Assert.Null(charge.PaidAmount);
+        Assert.Null(charge.PaidAt);
+        await _chargeRepository.DidNotReceive().UpdateAsync(Arg.Any<Charge>());
+        await _financialAuditRepository.DidNotReceive().StageAsync(Arg.Any<FinancialAuditLog>());
     }
 
     [Fact]
