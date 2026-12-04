@@ -15,6 +15,7 @@ import 'package:avelri_gestao/features/students/presentation/student_details_vie
 import 'package:avelri_gestao/features/students/presentation/student_financial_history_section.dart';
 import 'package:avelri_gestao/features/students/presentation/student_physical_access_section.dart';
 import 'package:avelri_gestao/features/students/presentation/student_invite_share_links.dart';
+import 'package:avelri_gestao/features/students/presentation/student_access_recovery_action.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 const _studentAppBaseUrl = String.fromEnvironment(
@@ -531,9 +532,7 @@ class _StudentDetailsView extends StatelessWidget {
                                             whatsappLink,
                                             'o WhatsApp',
                                           ),
-                                          icon: const Icon(
-                                            Icons.chat_outlined,
-                                          ),
+                                          icon: const Icon(Icons.chat_outlined),
                                           label: const Text('Abrir WhatsApp'),
                                         ),
                                         TextButton(
@@ -584,6 +583,22 @@ class _StudentDetailsView extends StatelessWidget {
                                   : 'Habilitar acesso',
                             ),
                     ),
+                    if (student.isActive &&
+                        student.archivedAt == null &&
+                        student.appAccessEnabled &&
+                        student.userId != null) ...[
+                      const SizedBox(height: 8),
+                      StudentAccessRecoveryAction(
+                        studentId: student.id,
+                        studentName: student.name,
+                        studentEmail: student.email,
+                        studentsService: StudentsService(
+                          context.read<ApiClient>(),
+                        ),
+                        baseUrl: _studentAppBaseUrl,
+                        launchRecoveryUrl: launchInviteUrl,
+                      ),
+                    ],
                     if (hasPendingInvite) ...[
                       const SizedBox(height: 8),
                       OutlinedButton.icon(

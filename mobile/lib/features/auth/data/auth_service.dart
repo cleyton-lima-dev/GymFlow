@@ -24,6 +24,14 @@ class AuthService {
     );
   }
 
+  Future<void> redeemStudentAccess(String token, String password) async {
+    await _apiClient.post(
+      'api/students/access-recovery/redeem',
+      authenticated: false,
+      body: {'token': token, 'password': password},
+    );
+  }
+
   Future<CurrentUserResponse> getCurrentUser() async {
     final response = await _apiClient.get('api/auth/me');
 

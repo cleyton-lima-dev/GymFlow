@@ -3,6 +3,9 @@ import 'package:flutter/services.dart';
 import 'package:gymflow/features/students/models/student_summary.dart';
 import 'package:gymflow/features/students/presentation/student_details_view_model.dart';
 import 'package:gymflow/features/students/presentation/student_invite_share_links.dart';
+import 'package:gymflow/features/students/presentation/student_access_recovery_action.dart';
+import 'package:gymflow/features/students/data/students_service.dart';
+import 'package:gymflow/core/network/api_client.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -74,6 +77,26 @@ class StudentAppAccessSection extends StatelessWidget {
                     ),
                   ),
                 ],
+                if (isEligible &&
+                    student.appAccessEnabled &&
+                    student.userId != null) ...[
+                  const SizedBox(height: 12),
+                  StudentAccessRecoveryAction(
+                    studentId: student.id,
+                    studentName: student.name,
+                    studentEmail: student.email,
+                    studentsService: StudentsService(context.read<ApiClient>()),
+                    baseUrl: _studentAppBaseUrl,
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: viewModel.isUpdatingAppAccess
+                        ? null
+                        : () => _disableAppAccess(context, viewModel),
+                    icon: const Icon(Icons.mobile_off_outlined),
+                    label: const Text('Desabilitar acesso'),
+                  ),
+                ],
                 if (!isEligible) ...[
                   const SizedBox(height: 8),
                   Text(
@@ -87,6 +110,44 @@ class StudentAppAccessSection extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+
+  Future<void> _disableAppAccess(
+    BuildContext context,
+    StudentDetailsViewModel viewModel,
+  ) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Desabilitar acesso?'),
+        content: const Text(
+          'O aluno não poderá entrar no aplicativo. Sua conta e seus dados serão mantidos.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Desabilitar acesso'),
+          ),
+        ],
+      ),
+    );
+    if (!context.mounted || confirmed != true) return;
+    final result = await viewModel.setAppAccess(enabled: false);
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          result.succeeded
+              ? 'Acesso ao aplicativo desabilitado.'
+              : viewModel.appAccessErrorMessage ??
+                    'Não foi possível desabilitar o acesso.',
+        ),
+      ),
     );
   }
 
