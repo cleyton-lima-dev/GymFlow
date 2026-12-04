@@ -16,6 +16,7 @@ using GymFlow.Api.Platform;
 using GymFlow.Api.Services;
 using GymFlow.Api.Authorization;
 using GymFlow.Api.Maintenance;
+using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -232,6 +233,24 @@ builder.Services
                     context.Fail(
                         "UsuÃ¡rio inativo ou inexistente.");
 
+                    return;
+                }
+
+                var userVersionClaim = context.Principal?.FindFirst("credential_version")?.Value;
+                var userTokenVersion = 0L;
+                if (userVersionClaim is not null &&
+                    !long.TryParse(userVersionClaim, out userTokenVersion))
+                {
+                    context.Fail("Versão de credencial inválida.");
+                    return;
+                }
+                var db = context.HttpContext.RequestServices.GetRequiredService<GymFlow.Infrastructure.Data.AppDbContext>();
+                var currentCredentialVersion = await db.Users.AsNoTracking()
+                    .Where(x => x.Id == principalId && x.GymId == gymId)
+                    .Select(x => x.CredentialVersion).SingleOrDefaultAsync();
+                if (userTokenVersion != currentCredentialVersion)
+                {
+                    context.Fail("Credencial substituída.");
                     return;
                 }
 

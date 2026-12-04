@@ -34,7 +34,8 @@ public class JwtTokenService : ITokenService
             new Claim(ClaimTypes.Name, user.Name),
             new Claim(ClaimTypes.Email, user.Email),
             new Claim(ClaimTypes.Role, user.Role.ToString()),
-            new Claim("gym_id", user.GymId.ToString())
+            new Claim("gym_id", user.GymId.ToString()),
+            new Claim("credential_version", user.CredentialVersion.ToString(System.Globalization.CultureInfo.InvariantCulture))
         };
 
         var securityKey = new SymmetricSecurityKey(

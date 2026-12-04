@@ -13,6 +13,7 @@ public class User
     public string Email { get; set; } = string.Empty;
 
     public string PasswordHash { get; set; } = string.Empty;
+    public long CredentialVersion { get; set; }
 
     public UserRole Role { get; set; }
 
