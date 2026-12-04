@@ -10,9 +10,9 @@ export interface DesktopRelease {
 // A URL está preparada; o portal só exibe o link após autorização explícita.
 export const desktopRelease: DesktopRelease = {
   status: 'available',
-  version: '1.0.0+1',
+  version: '1.0.3+4',
   requirements: null,
-  downloadUrl: 'https://avelri-gestao-downloads.pages.dev/updates/production/installers/AvelriGestao-Production-1.0.0+1-0ba7dc25.exe',
-  sizeBytes: 31575668,
-  sha256: '500A7C82D34CC2E9D502F5FA24EF59D26729B7856E09094A2AC6C2BC4B1858EA',
+  downloadUrl: 'https://avelri-gestao-downloads.pages.dev/updates/production/installers/AvelriGestao-Production-1.0.3+4-702aeae1.exe',
+  sizeBytes: 70013361,
+  sha256: 'A32997FA46E44E846FF559BC8DE5878C29B4E1FFB4C802F6EEC1EAC3E81CC3CE',
 };
