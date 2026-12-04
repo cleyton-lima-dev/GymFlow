@@ -1,5 +1,7 @@
-Uri? activationHashRouteForDirectUrl(Uri location) {
-  if (location.path != '/ativar') return null;
+const publicTokenPaths = {'/ativar', '/recuperar-acesso'};
+
+Uri? publicTokenHashRouteForDirectUrl(Uri location) {
+  if (!publicTokenPaths.contains(location.path)) return null;
 
   final route = Uri(
     path: location.path,
@@ -15,9 +17,13 @@ Uri? activationHashRouteForDirectUrl(Uri location) {
   );
 }
 
-Uri? activationHashRouteWithoutToken(Uri location) {
+Uri? publicTokenHashRouteWithoutToken(Uri location) {
   final route = Uri.tryParse(location.fragment);
-  if (route == null || route.path != '/ativar' || !route.hasQuery) return null;
+  if (route == null ||
+      !publicTokenPaths.contains(route.path) ||
+      !route.hasQuery) {
+    return null;
+  }
 
   final query = Map<String, String>.from(route.queryParameters)
     ..remove('token');
@@ -28,3 +34,12 @@ Uri? activationHashRouteWithoutToken(Uri location) {
   );
   return location.replace(fragment: cleanRoute.toString());
 }
+
+Uri? activationHashRouteForDirectUrl(Uri location) => location.path == '/ativar'
+    ? publicTokenHashRouteForDirectUrl(location)
+    : null;
+
+Uri? activationHashRouteWithoutToken(Uri location) =>
+    Uri.tryParse(location.fragment)?.path == '/ativar'
+    ? publicTokenHashRouteWithoutToken(location)
+    : null;
