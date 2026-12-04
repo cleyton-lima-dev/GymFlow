@@ -273,11 +273,14 @@ public partial class TenantEnrollmentAccessTests
     private sealed class ThrowingG6ErpPolicy : IGymErpPolicy
     {
         public bool IsEnabled(Guid gymId) => throw new InvalidOperationException("Synthetic entitlement resolution failure");
+        public bool AllowsStudentAppAccessWithoutValidEnrollment(Guid gymId) =>
+            throw new InvalidOperationException("Synthetic student app access policy resolution failure");
     }
 
     private sealed class MutableG6ErpPolicy : IGymErpPolicy
     {
         public bool Enabled { get; set; } = true;
         public bool IsEnabled(Guid gymId) => Enabled;
+        public bool AllowsStudentAppAccessWithoutValidEnrollment(Guid gymId) => false;
     }
 }

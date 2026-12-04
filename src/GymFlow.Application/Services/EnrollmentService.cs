@@ -648,8 +648,11 @@ public class EnrollmentService
                         ? null
                         : GetEffectiveChargeStatus(
                             charge.Status,
+                            charge.VerificationStatus,
                             charge.DueDate,
                             today),
+                    VerificationStatus = charge?.VerificationStatus,
+                    PaymentOrigin = charge?.PaymentOrigin,
                     PaidAt = charge?.PaidAt,
 
                     CreatedAt = enrollment.CreatedAt
@@ -686,10 +689,12 @@ public class EnrollmentService
 
     private static ChargeStatus GetEffectiveChargeStatus(
     ChargeStatus status,
+    ChargeVerificationStatus verificationStatus,
     DateOnly dueDate,
     DateOnly today)
     {
-        if (status == ChargeStatus.Pending &&
+        if (verificationStatus == ChargeVerificationStatus.Verified &&
+            status == ChargeStatus.Pending &&
             dueDate < today)
         {
             return ChargeStatus.Overdue;

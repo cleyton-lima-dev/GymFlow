@@ -10,11 +10,30 @@ param(
     [string]$InnoSetupCompiler,
     [Parameter(Mandatory = $true)]
     [string]$VCRedistPath,
-    [switch]$MicrosoftRedistributionRightsConfirmed
+
+    [Parameter(Mandatory = $true)]
+    [string]$AccessAgentPackagePath,
+
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern('^[0-9A-Fa-f]{64}$')]
+    [string]$ExpectedAccessAgentPackageSha256,
+
+    [switch]$MicrosoftRedistributionRightsConfirmed,
+    [string]$DistributionLegalApprovalPath = (Join-Path $PSScriptRoot '..\..\docs\distribution\legal-approval.DRAFT.json')
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+Import-Module (Join-Path $PSScriptRoot 'DistributionLegal.psm1') -Force
+$distributionLegal = Get-AvelriApprovedDistributionLegalInputs -ApprovalPath $DistributionLegalApprovalPath
+if ($distributionLegal.NoticesSourceCommit -cne $SourceCommit) {
+    throw 'The third-party notice inventory must correspond to the selected SourceCommit.'
+}
+Import-Module (Join-Path $PSScriptRoot 'ProductionToolchain.psm1') -Force
+$visualStudioInstance = Resolve-AvelriStableVisualStudio
+$stableToolchain = Get-AvelriStableToolchain -VisualStudioInstance $visualStudioInstance
+$cmakeEnvironment = Get-AvelriPinnedCMakeEnvironment -Toolchain $stableToolchain
 
 if ([string]::IsNullOrWhiteSpace($InnoSetupCompiler)) {
     if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
@@ -27,6 +46,7 @@ $expectedApiBaseUrl = 'https://gymflow-api-prod.fly.dev'
 $expectedProductionAppId = 'B46B7D1A-6E54-4C0A-A1E2-5F41C6D92837'
 $expectedMsvcToolsetVersion = '14.50.35717'
 $expectedMsvcCompilerVersion = '19.50.35740.0'
+$expectedMsvcCompilerPath = $stableToolchain.CompilerPath
 $updateDownloadOrigin = 'https://avelri-gestao-downloads.pages.dev'
 $updateManifestUrl = $updateDownloadOrigin + '/updates/production/release.json'
 $updateSignatureUrl = $updateDownloadOrigin + '/updates/production/release.sig'
@@ -37,6 +57,8 @@ $productionIss = Join-Path $PSScriptRoot 'AvelriGestao-Production.iss'
 $homologationIss = Join-Path $PSScriptRoot 'AvelriGestao-Homologacao.iss'
 $vcRedistHelper = Join-Path $PSScriptRoot 'Install-VCRedistElevated.ps1'
 $redistributionTermsDoc = Join-Path $PSScriptRoot 'MicrosoftVCRedist-Redistribution-Conditions.md'
+$accessAgentProvisioner = Join-Path $repoRoot 'scripts\access-agent\Provision-AccessAgentFromBundle.ps1'
+$accessAgentPairingAction = Join-Path $repoRoot 'scripts\access-agent\Pair-AccessAgent.ps1'
 
 if ($SourceCommit -notmatch '^[0-9a-f]{40}$') {
     throw 'SourceCommit must be an explicit full lowercase Git commit SHA.'
@@ -53,11 +75,24 @@ if (-not (Test-Path -LiteralPath $vcRedistHelper -PathType Leaf)) {
 if (-not (Test-Path -LiteralPath $redistributionTermsDoc -PathType Leaf)) {
     throw 'The Microsoft Visual C++ redistribution conditions checklist is missing.'
 }
+foreach ($agentScript in @($accessAgentProvisioner, $accessAgentPairingAction)) {
+    if (-not (Test-Path -LiteralPath $agentScript -PathType Leaf)) {
+        throw 'An AccessAgent installation or pairing helper is missing.'
+    }
+}
 if (-not $MicrosoftRedistributionRightsConfirmed) {
     throw 'Confirm licensed Visual Studio use and redistribution rights for the exact edition/channel (including Insiders, if applicable) before bundling the Microsoft Visual C++ Redistributable.'
 }
 if (-not (Test-Path -LiteralPath $VCRedistPath -PathType Leaf)) {
     throw 'The explicitly supplied offline Microsoft Visual C++ x64 Redistributable is missing.'
+}
+if (-not (Test-Path -LiteralPath $AccessAgentPackagePath -PathType Leaf)) {
+    throw 'The validated self-contained win-x64 AccessAgent package is missing.'
+}
+$AccessAgentPackagePath = (Get-Item -LiteralPath $AccessAgentPackagePath).FullName
+$accessAgentPackageHash = (Get-FileHash -LiteralPath $AccessAgentPackagePath -Algorithm SHA256).Hash
+if ($accessAgentPackageHash -ine $ExpectedAccessAgentPackageSha256) {
+    throw 'The AccessAgent package does not match its independently recorded SHA-256.'
 }
 if (-not (Test-Path -LiteralPath $FlutterExecutable -PathType Leaf)) {
     throw 'The explicitly configured Flutter launcher is unavailable.'
@@ -65,24 +100,13 @@ if (-not (Test-Path -LiteralPath $FlutterExecutable -PathType Leaf)) {
 if (-not (Test-Path -LiteralPath $InnoSetupCompiler -PathType Leaf)) {
     throw 'The explicitly configured Inno Setup compiler is unavailable.'
 }
-$programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)', 'Process')
-if ([string]::IsNullOrWhiteSpace($programFilesX86)) {
-    throw 'The Visual Studio Installer location is unavailable.'
-}
-$vsWherePath = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
-if (-not (Test-Path -LiteralPath $vsWherePath -PathType Leaf)) {
-    throw 'Visual Studio Installer vswhere is unavailable.'
-}
-$msvcRelativePath = 'VC\Tools\MSVC\' + $expectedMsvcToolsetVersion + '\bin\Hostx64\x64\cl.exe'
-$msvcCandidates = @(& $vsWherePath -products '*' -prerelease -find $msvcRelativePath)
-if ($LASTEXITCODE -ne 0 -or $msvcCandidates.Count -ne 1) {
-    throw 'Expected exactly one installed MSVC 14.50 x64 compiler.'
-}
-$msvcCompiler = Get-Item -LiteralPath $msvcCandidates[0] -ErrorAction Stop
-$expectedMsvcCompilerPath = $msvcCompiler.FullName
-if ($msvcCompiler.VersionInfo.FileVersion -cne $expectedMsvcCompilerVersion) {
-    throw 'The pinned MSVC 14.50 compiler is missing or has an unexpected version.'
-}
+Assert-AvelriCompilerIdentity `
+    -ExpectedCompilerPath $expectedMsvcCompilerPath `
+    -ActualCompilerPath $stableToolchain.CompilerPath `
+    -ExpectedCompilerVersion $expectedMsvcCompilerVersion `
+    -ActualCompilerVersion $stableToolchain.CompilerVersion `
+    -ExpectedToolsetVersion $expectedMsvcToolsetVersion `
+    -ActualToolsetVersion $stableToolchain.ToolsetVersion
 $productionIssText = [IO.File]::ReadAllText($productionIss)
 $homologationIssText = [IO.File]::ReadAllText($homologationIss)
 $vcRedistVersionParts = @('Major', 'Minor', 'Build', 'Revision') | ForEach-Object {
@@ -136,6 +160,70 @@ if ($vcRedistItem.Length -eq 0 -or
         [Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -cne 'Microsoft Corporation') {
     throw 'The Visual C++ Redistributable failed pinned SHA-256, version, or Microsoft Authenticode verification.'
 }
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$agentArchive = [IO.Compression.ZipFile]::OpenRead($AccessAgentPackagePath)
+try {
+    $agentEntries = @($agentArchive.Entries)
+    $agentManifestEntry = $agentArchive.GetEntry('SHA256SUMS.txt')
+    $agentBuildInfoEntry = $agentArchive.GetEntry('BUILD-INFO.txt')
+    $agentSettingsEntry = $agentArchive.GetEntry('appsettings.json')
+    if ($null -eq $agentManifestEntry -or $null -eq $agentBuildInfoEntry -or $null -eq $agentSettingsEntry -or
+        $null -ne $agentArchive.GetEntry('appsettings.Development.json')) {
+        throw 'The AccessAgent archive lacks its manifest or operational files, or includes Development settings.'
+    }
+
+    $manifestReader = [IO.StreamReader]::new($agentManifestEntry.Open())
+    try { $agentManifestLines = @($manifestReader.ReadToEnd() -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) }
+    finally { $manifestReader.Dispose() }
+    if ($agentManifestLines.Count -eq 0 -or $agentEntries.Count -ne ($agentManifestLines.Count + 1)) {
+        throw 'The AccessAgent archive file list differs from its SHA-256 manifest.'
+    }
+
+    $manifestPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($line in $agentManifestLines) {
+        if ($line -notmatch '^([0-9A-Fa-f]{64})\s{2,}(.+)$') { throw 'The AccessAgent package manifest is malformed.' }
+        $expectedHash = $Matches[1]
+        $relativePath = $Matches[2].Trim().Replace('\', '/')
+        if ([string]::IsNullOrWhiteSpace($relativePath) -or $relativePath.StartsWith('/') -or
+            $relativePath -match '(^|/)\.\.(/|$)' -or -not $manifestPaths.Add($relativePath)) {
+            throw 'The AccessAgent package manifest contains an unsafe or duplicate path.'
+        }
+        $entry = $agentArchive.GetEntry($relativePath)
+        if ($null -eq $entry -or $entry.FullName.TrimEnd('/') -cne $relativePath) {
+            throw 'An AccessAgent file listed in the manifest is absent from the archive.'
+        }
+        $entryStream = $entry.Open()
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $actualHash = [BitConverter]::ToString($sha.ComputeHash($entryStream)).Replace('-', '') }
+        finally { $sha.Dispose(); $entryStream.Dispose() }
+        if ($actualHash -ine $expectedHash) { throw 'An AccessAgent archive entry failed its SHA-256 check.' }
+    }
+
+    $buildInfoReader = [IO.StreamReader]::new($agentBuildInfoEntry.Open())
+    try { $agentBuildInfo = $buildInfoReader.ReadToEnd() }
+    finally { $buildInfoReader.Dispose() }
+    $agentVersionMatch = [regex]::Match($agentBuildInfo, '(?m)^AssemblyFileVersion=(?<value>\d+\.\d+\.\d+\.\d+)\s*$')
+    if (-not $agentVersionMatch.Success -or
+        $agentBuildInfo -notmatch '(?m)^TargetFramework=net10\.0\s*$' -or
+        $agentBuildInfo -notmatch '(?m)^RuntimeIdentifier=win-x64\s*$' -or
+        $agentBuildInfo -notmatch '(?m)^Deployment=self-contained\s*$' -or
+        $agentBuildInfo -notmatch '(?m)^ApiBaseUrl=specified at installation; not embedded\s*$') {
+        throw 'The bundled AccessAgent is not the expected self-contained win-x64 production package.'
+    }
+
+    $settingsReader = [IO.StreamReader]::new($agentSettingsEntry.Open())
+    try { $agentSettings = $settingsReader.ReadToEnd() | ConvertFrom-Json }
+    finally { $settingsReader.Dispose() }
+    if ($agentSettings.Devices.ToletusLiteNet2.EnablePhysicalPassageConfirmation -ne $false) {
+        throw 'The bundled AccessAgent must keep physical passage confirmation disabled by default.'
+    }
+
+    $accessAgentVersion = $agentVersionMatch.Groups['value'].Value
+    $accessAgentPackageBytes = (Get-Item -LiteralPath $AccessAgentPackagePath).Length
+}
+finally { $agentArchive.Dispose() }
+
 $productionAppIdMatch = [regex]::Match($productionIssText, '(?m)^AppId=\{\{(?<id>[0-9A-Fa-f-]{36})\}')
 $homologationAppIdMatch = [regex]::Match($homologationIssText, '(?m)^AppId=\{\{(?<id>[0-9A-Fa-f-]{36})\}')
 if (-not $productionAppIdMatch.Success -or
@@ -255,10 +343,21 @@ $isccVersionExitCode = $LASTEXITCODE
 $isccVersionText = (@($isccVersionOutput) | ForEach-Object { $_.ToString() }) -join "`n"
 $isccVersionMatch = [regex]::Match($isccVersionText,
     '(?m)(?:Compiler engine version:\s*)?Inno Setup (?<version>\d+\.\d+\.\d+)\b')
-if ($isccVersionExitCode -ne 0 -or -not $isccVersionMatch.Success) {
-    throw 'Could not determine the Inno Setup compiler engine version from ISCC --version.'
+if ($isccVersionExitCode -eq 0 -and $isccVersionMatch.Success) {
+    $isccVersion = $isccVersionMatch.Groups['version'].Value
 }
-$isccVersion = $isccVersionMatch.Groups['version'].Value
+else {
+    # ISCC 6.7.3 rejects --version; use its matching per-user installation record.
+    $innoRegistration = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1' -ErrorAction SilentlyContinue
+    if ($null -eq $innoRegistration -or
+        [string]::IsNullOrWhiteSpace([string]$innoRegistration.InstallLocation) -or
+        [string]$innoRegistration.DisplayVersion -notmatch '^\d+\.\d+\.\d+$' -or
+        [IO.Path]::GetFullPath((Join-Path $innoRegistration.InstallLocation 'ISCC.exe')) -ine
+            [IO.Path]::GetFullPath($InnoSetupCompiler)) {
+        throw 'Could not determine the Inno Setup compiler version from ISCC or its matching installation record.'
+    }
+    $isccVersion = [string]$innoRegistration.DisplayVersion
+}
 $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $runId = [guid]::NewGuid().ToString('N')
 $outputRoot = 'C:\gf-i69-prod'
@@ -277,6 +376,9 @@ $sourceArchive = Join-Path $runRoot 'desktop-source.zip'
 $sourceRoot = Join-Path $runRoot 'source'
 New-Item -ItemType Directory -Path $sourceRoot | Out-Null
 $desktopRoot = Join-Path $sourceRoot 'desktop'
+$cmakeBuildRoot = Join-Path $desktopRoot 'build\windows'
+$cmakeToolchainFile = Join-Path $runRoot 'StableToolchain.cmake'
+$configureLog = Join-Path $runRoot 'flutter-configure.log'
 $buildLog = Join-Path $runRoot 'flutter-build.log'
 $pubLog = Join-Path $runRoot 'flutter-pub-get.log'
 $compilerLog = Join-Path $runRoot 'inno-compile.log'
@@ -303,7 +405,7 @@ try {
         -not (Test-Path -LiteralPath $lockPath -PathType Leaf)) {
         throw 'The clean source archive lacks pubspec.yaml or pubspec.lock.'
     }
-    if (Test-Path -LiteralPath (Join-Path $desktopRoot 'build\windows')) {
+    if (Test-Path -LiteralPath $cmakeBuildRoot) {
         throw 'The clean source archive contains a Windows CMake build tree.'
     }
     $pubspecText = [IO.File]::ReadAllText($pubspecPath)
@@ -314,10 +416,15 @@ try {
     $commitShort = $SourceCommit.Substring(0, 8)
     $flutterBuildArgs = @('build', 'windows', '--release', '--no-pub',
         ('--build-name=' + $appVersion), ('--build-number=' + $buildNumber)) + $flutterDartDefines
+    $flutterConfigureArgs = @($flutterBuildArgs) + '--config-only'
     $commandLines = @(
         'git archive --format=zip --output=<runRoot>\desktop-source.zip ' + $SourceCommit + ' desktop'
         'flutter pub get --offline'
-        ('VCToolsVersion=' + $expectedMsvcToolsetVersion)
+        ('CMAKE_GENERATOR=' + $cmakeEnvironment.CMAKE_GENERATOR)
+        ('CMAKE_GENERATOR_INSTANCE=' + $cmakeEnvironment.CMAKE_GENERATOR_INSTANCE)
+        ('CMAKE_GENERATOR_TOOLSET=' + $cmakeEnvironment.CMAKE_GENERATOR_TOOLSET)
+        ('CMAKE_TOOLCHAIN_FILE=' + $cmakeToolchainFile)
+        ('flutter ' + ($flutterConfigureArgs -join ' '))
         ('flutter ' + ($flutterBuildArgs -join ' '))
         ('ISCC.exe /DAppSource=<ReleaseDir> /DBuildMetadata=<BuildInfo> /DInstallerOutput=<InstallerDir> /DAppVersion=' +
             $appVersion + ' /DBuildNumber=' + $buildNumber + ' /DCommitShort=' + $commitShort +
@@ -332,15 +439,15 @@ try {
         Add-ExitCodeEvidence -Stage 'flutter_pub_get' -ExitCode $pubExitCode
         if ($pubExitCode -ne 0) { throw "Flutter offline dependency resolution failed (exit $pubExitCode); see $pubLog." }
 
-        $previousVCToolsVersion = [Environment]::GetEnvironmentVariable('VCToolsVersion', 'Process')
-        try {
-            [Environment]::SetEnvironmentVariable('VCToolsVersion', $expectedMsvcToolsetVersion, 'Process')
-            & $FlutterExecutable @flutterBuildArgs *> $buildLog
-            $buildExitCode = $LASTEXITCODE
-        }
-        finally {
-            [Environment]::SetEnvironmentVariable('VCToolsVersion', $previousVCToolsVersion, 'Process')
-        }
+        $configuration = Invoke-AvelriWindowsReleaseConfiguration `
+            -Toolchain $stableToolchain -DesktopRoot $desktopRoot `
+            -ToolchainFilePath $cmakeToolchainFile -FlutterExecutable $FlutterExecutable `
+            -FlutterBuildArguments $flutterBuildArgs -ConfigureLogPath $configureLog -ExitCodePath $exitCodePath
+        $configuredCMakeCachePath = $configuration.CachePath
+        $configuredCompilerInfoPath = $configuration.CompilerInfoPath
+
+        & $FlutterExecutable @flutterBuildArgs *> $buildLog
+        $buildExitCode = $LASTEXITCODE
         Add-ExitCodeEvidence -Stage 'flutter_build_windows_release' -ExitCode $buildExitCode
         if ($buildExitCode -ne 0) { throw "Flutter Release build failed (exit $buildExitCode); see $buildLog." }
     }
@@ -354,25 +461,22 @@ try {
         throw 'Expected exactly one complete Windows Release output with Flutter assets.'
     }
     $appSource = $releaseExecutables[0].Directory.FullName
-    $compilerInfoFiles = @(Get-ChildItem -LiteralPath (Join-Path $desktopRoot 'build\windows') `
-        -Filter 'CMakeCXXCompiler.cmake' -File -Recurse -ErrorAction SilentlyContinue)
-    if ($compilerInfoFiles.Count -ne 1) {
-        throw 'Expected exactly one CMake C++ compiler provenance file for the Windows Release build.'
+    $cmakeCacheFiles = @(Get-ChildItem -LiteralPath $cmakeBuildRoot -Filter 'CMakeCache.txt' -File -Recurse -ErrorAction SilentlyContinue)
+    $compilerInfoFiles = @(Get-ChildItem -LiteralPath $cmakeBuildRoot -Filter 'CMakeCXXCompiler.cmake' -File -Recurse -ErrorAction SilentlyContinue)
+    if ($cmakeCacheFiles.Count -ne 1 -or $compilerInfoFiles.Count -ne 1 -or
+        -not (Test-AvelriPathEqual -Left $cmakeCacheFiles[0].FullName -Right $configuredCMakeCachePath) -or
+        -not (Test-AvelriPathEqual -Left $compilerInfoFiles[0].FullName -Right $configuredCompilerInfoPath)) {
+        throw 'The CMake cache or compiler provenance changed unexpectedly during the Windows Release build.'
     }
-    $compilerInfo = [IO.File]::ReadAllText($compilerInfoFiles[0].FullName)
-    $msvcVersionMatch = [regex]::Match($compilerInfo,
-        '(?m)^set\(CMAKE_CXX_COMPILER_VERSION "(?<version>19\.\d+\.\d+\.\d+)"\)\s*$')
-    if ($compilerInfo -notmatch '(?m)^set\(CMAKE_CXX_COMPILER_ID "MSVC"\)\s*$' -or
-        -not $msvcVersionMatch.Success) {
-        throw 'Windows Release C++ compiler is not a recognized MSVC v14 toolset.'
+    $buildCMakeProvenance = Assert-AvelriCMakeProvenance `
+        -CMakeCachePath $cmakeCacheFiles[0].FullName `
+        -CompilerInfoPath $compilerInfoFiles[0].FullName `
+        -FreshBuildRoot $cmakeBuildRoot `
+        -Toolchain $stableToolchain -RequireReleaseBuildEvidence
+    if ((Get-FileHash -LiteralPath $cmakeToolchainFile -Algorithm SHA256).Hash -cne $configuration.ToolchainFileSHA256) {
+        throw 'The pinned CMake toolchain file changed during the Windows Release build.'
     }
-    $msvcVersion = [Version]$msvcVersionMatch.Groups['version'].Value
-    $compilerPathMatch = [regex]::Match($compilerInfo, '(?m)^set\(CMAKE_CXX_COMPILER "(?<path>[^"]+)"\)\s*$')
-    if ($msvcVersion -ne [Version]$expectedMsvcCompilerVersion -or
-        -not $compilerPathMatch.Success -or
-        ($compilerPathMatch.Groups['path'].Value -replace '/', '\') -ine $expectedMsvcCompilerPath) {
-        throw 'Windows Release did not use the pinned MSVC 14.50 x64 compiler.'
-    }
+    $msvcVersion = [Version]$buildCMakeProvenance.CompilerVersion
     $minimumRuntimeForBuild = New-Object Version(14, $msvcVersion.Minor, $msvcVersion.Build, $msvcVersion.Revision)
     if ([Version]$vcRedistVersion -lt $minimumRuntimeForBuild) {
         throw ('Bundled Visual C++ Redistributable ' + $vcRedistVersion +
@@ -394,16 +498,43 @@ try {
         ('AVELRI_UPDATE_KEY_ID=' + $updateKeyId)
         ('AVELRI_UPDATE_PUBLIC_KEY_BASE64=' + $updatePublicKeyBase64)
         ('BuildScriptSHA256=' + (Get-FileHash -LiteralPath $MyInvocation.MyCommand.Path -Algorithm SHA256).Hash)
+        ('TermsRevision=' + $distributionLegal.Revision)
+        ('TermsSHA256=' + $distributionLegal.SHA256)
+        ('LegalApprovalSHA256=' + $distributionLegal.ApprovalSHA256)
+        ('ThirdPartyNoticesInventorySHA256=' + $distributionLegal.NoticesInventorySHA256)
         ('InstallerScriptSHA256=' + (Get-FileHash -LiteralPath $productionIss -Algorithm SHA256).Hash)
         ('VCRedistHelperSHA256=' + (Get-FileHash -LiteralPath $vcRedistHelper -Algorithm SHA256).Hash)
         ('VCRedistVersion=' + $vcRedistVersion)
         ('VCRedistSHA256=' + $vcRedistActualHash)
         'VCRedistAuthenticode=Valid (Microsoft Corporation)'
+        ('VisualStudioInstallationPath=' + $stableToolchain.VisualStudioRoot)
+        ('VisualStudioInstallationVersion=' + $visualStudioInstance.installationVersion)
+        ('VisualStudioChannel=' + $visualStudioInstance.channelId)
+        'VisualStudioIsPrerelease=false'
+        ('CMakeGenerator=' + $buildCMakeProvenance.Generator)
+        ('CMakeGeneratorInstance=' + $buildCMakeProvenance.Instance)
+        ('CMakeGeneratorToolset=' + $buildCMakeProvenance.Toolset)
+        ('CMakeCompilerPath=' + $buildCMakeProvenance.Compiler)
+        ('CMakeCompilerInfoSHA256=' + (Get-FileHash -LiteralPath $compilerInfoFiles[0].FullName -Algorithm SHA256).Hash)
+        ('CMakeCacheSHA256=' + (Get-FileHash -LiteralPath $cmakeCacheFiles[0].FullName -Algorithm SHA256).Hash)
+        ('CMakeToolchainFileSHA256=' + $configuration.ToolchainFileSHA256)
+        ('CMakeToolsetPropsSHA256=' + (Get-FileHash -LiteralPath $buildCMakeProvenance.ToolsetPropsPath -Algorithm SHA256).Hash)
+        ('CMakeAppProjectSHA256=' + $buildCMakeProvenance.AppProjectSHA256)
+        ('MSVCReleaseBuildStateSHA256=' + (Get-FileHash -LiteralPath $buildCMakeProvenance.ReleaseBuildStatePath -Algorithm SHA256).Hash)
+        ('ProductionToolchainModuleSHA256=' + (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'ProductionToolchain.psm1') -Algorithm SHA256).Hash)
         ('MSVCCompilerVersion=' + $msvcVersion)
         ('MSVCToolsetVersion=' + $expectedMsvcToolsetVersion)
         ('FlutterSdkVersion=' + $flutterVersion)
         ('FlutterSdkRevision=' + $flutterRevision)
         ('InnoSetupCompiler=' + $isccVersion)
+        ('AccessAgentPackageVersion=' + $accessAgentVersion)
+        'AccessAgentPackageRuntime=win-x64 self-contained'
+        ('AccessAgentPackageBytes=' + $accessAgentPackageBytes)
+        ('AccessAgentPackageSHA256=' + $accessAgentPackageHash)
+        ('AccessAgentProvisionerSHA256=' + (Get-FileHash -LiteralPath $accessAgentProvisioner -Algorithm SHA256).Hash)
+        ('AccessAgentPairingActionSHA256=' + (Get-FileHash -LiteralPath $accessAgentPairingAction -Algorithm SHA256).Hash)
+        'AccessAgentExistingService=preserved without update or restart'
+        'AccessAgentNewService=created disabled and unpaired; starts only after Admin pairing'
         ('BuildTimestampLocal=' + (Get-Date -Format 'yyyy-MM-ddTHH:mm:ssK'))
     )
     [IO.File]::WriteAllText($buildMetadata, ([string]::Join("`r`n", $metadataLines) + "`r`n"), (New-Object Text.UTF8Encoding($false)))
@@ -418,6 +549,15 @@ try {
         ('/DBuildNumber=' + $buildNumber) `
         ('/DCommitShort=' + $commitShort) `
         ('/DVCRedistPath=' + $VCRedistPath) `
+        ('/DAccessAgentPackagePath="' + $AccessAgentPackagePath + '"') `
+        ('/DAccessAgentPackageSha256="' + $accessAgentPackageHash + '"') `
+        ('/DAccessAgentProvisionerScriptPath="' + $accessAgentProvisioner + '"') `
+        ('/DAccessAgentPairingScriptPath="' + $accessAgentPairingAction + '"') `
+        ('/DAvelriTermsFile="' + $distributionLegal.TermsPath + '"') `
+        ('/DAvelriTermsRevision="' + $distributionLegal.Revision + '"') `
+        ('/DAvelriTermsSha256="' + $distributionLegal.SHA256 + '"') `
+        ('/DAvelriThirdPartyNoticesDir="' + $distributionLegal.NoticesDirectory + '"') `
+        '/DAvelriTermsApproved=1' `
         '/DMicrosoftRedistributionRightsConfirmed=1' `
         $productionIss *> $compilerLog
     $compilerExitCode = $LASTEXITCODE
@@ -449,6 +589,8 @@ try {
     Write-Output ('SHA256=' + $installerHash)
     Write-Output ('VCRedistVersion=' + $vcRedistVersion)
     Write-Output ('VCRedistSHA256=' + $vcRedistActualHash)
+    Write-Output ('AccessAgentPackageVersion=' + $accessAgentVersion)
+    Write-Output ('AccessAgentPackageSHA256=' + $accessAgentPackageHash)
     Write-Output ('BuildManifest=' + $buildMetadata)
     Write-Output ('ExitCodes=' + $exitCodePath)
     Write-Output ('BuildCommands=' + $commandPath)

@@ -2,6 +2,7 @@ using System.Security.Claims;
 using GymFlow.Api.Services;
 using GymFlow.Api.Authorization;
 using GymFlow.Application.DTOs.Migrations;
+using GymFlow.Domain.Enums;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -58,7 +59,7 @@ public sealed class MigrationsController(MigrationService migrations) : Controll
     {
         if (!TryGetIdentity(out var gymId, out _)) return Unauthorized();
         Response.Headers.CacheControl = "no-store";
-        try { return Ok(await migrations.PreviewAsync(gymId, sessionId, request, token)); }
+        try { return Ok(Classify(await migrations.PreviewAsync(gymId, sessionId, request, token))); }
         catch (ArgumentException exception) { return BadRequest(new { message = exception.Message }); }
         catch (KeyNotFoundException exception) { return NotFound(new { message = exception.Message }); }
         catch (InvalidOperationException exception) { return Conflict(new { message = exception.Message }); }
@@ -74,7 +75,7 @@ public sealed class MigrationsController(MigrationService migrations) : Controll
     {
         if (!TryGetIdentity(out var gymId, out _)) return Unauthorized();
         Response.Headers.CacheControl = "no-store";
-        try { return Ok(await migrations.GetBatchReviewAsync(gymId, sessionId, batchId, token)); }
+        try { return Ok(Classify(await migrations.GetBatchReviewAsync(gymId, sessionId, batchId, token))); }
         catch (KeyNotFoundException exception) { return NotFound(new { message = exception.Message }); }
         catch (InvalidOperationException exception) { return Conflict(new { message = exception.Message }); }
         catch (DbUpdateConcurrencyException) { return Conflict(new { message = "A sessão ou o lote mudou durante a revisão." }); }
@@ -83,6 +84,38 @@ public sealed class MigrationsController(MigrationService migrations) : Controll
         catch (PostgresException exception) when (exception.SqlState is "40001" or "40P01" or "23505")
         { return Conflict(new { message = "A sessão ou o lote mudou durante a revisão." }); }
     }
+
+    // Classification is a response projection. It does not enter stored previews or fingerprints.
+    private static MigrationBatchPreviewResponse Classify(MigrationBatchPreviewResponse preview) =>
+        preview with
+        {
+            Rows = preview.Rows.Select(row =>
+            {
+                var known = row.ExistingTargetId is { } target &&
+                    row.Candidates.All(candidate => candidate.TargetId == target);
+                var classification = row switch
+                {
+                    { RequiresFinancialResolution: true } when row.Errors.Count > 0 &&
+                        row.Errors.All(error => error.StartsWith("Conflito de situação financeira:", StringComparison.Ordinal)) &&
+                        (row.Values.GetValueOrDefault("chargeState") != "paid" ||
+                         row.Values.GetValueOrDefault("historicalEvidenceSha256") is { Length: 64 } hash && hash.All(Uri.IsHexDigit)) &&
+                        row.Values.GetValueOrDefault("resolvedFinancialTargetKey")?.StartsWith("enrollment:", StringComparison.Ordinal) == true
+                        => "historicalFinancialUpdate",
+                    { IsValid: false } => "review",
+                    _ when known => "unchanged",
+                    _ when row.Candidates.Count != 0 => "review",
+                    _ => preview.EntityType switch
+                    {
+                        MigrationEntityType.Students => "newStudent",
+                        MigrationEntityType.Plans => "newPlan",
+                        MigrationEntityType.Enrollments => "newCycle",
+                        _ => "review"
+                    }
+                };
+                return row with { Values = new Dictionary<string, string?>(row.Values)
+                    { ["classification"] = classification } };
+            }).ToList()
+        };
 
     [HttpPost("{sessionId:guid}/batches/{batchId:guid}/review")]
     [RequestSizeLimit(1_000_000)]

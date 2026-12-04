@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using GymFlow.Domain.Enums;
 
 namespace GymFlow.Application.DTOs.Migrations;
@@ -25,7 +26,8 @@ public sealed record MigrationRowInput(
     string? ChargeState,
     string? ChargeDueDate,
     string? EnrollmentExternalId = null,
-    string? ChargeExternalId = null);
+    string? ChargeExternalId = null,
+    string? HistoricalEvidenceSha256 = null);
 
 public sealed record ReviewMigrationBatchRequest(List<MigrationRowDecision>? Decisions, string? Fingerprint = null);
 
@@ -113,7 +115,9 @@ public sealed record MigrationBatchResult(
     Guid? ReviewedByUserId = null,
     DateTime? ReviewedAt = null,
     Guid? EffectiveStudentId = null,
-    bool? RequiredHumanReview = null);
+    bool? RequiredHumanReview = null,
+    string? HistoricalEvidenceSha256 = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StartDateSource = null);
 
 public static class MigrationBatchResultTotalsCalculator
 {

@@ -11,7 +11,7 @@ import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
 
 void main() {
-  test('serializes unmapped contractual columns as null fields', () {
+  test('sends missing start and duration with the contractual end', () {
     final row = buildMigrationRowPayload(
       2,
       [
@@ -29,10 +29,9 @@ void main() {
         'externalId': 0,
         'studentExternalId': 1,
         'planExternalId': 2,
-        'startDate': 3,
-        'endDate': 4,
+        'endDate': 3,
       },
-      ['MAT-01', 'ALU-01', 'PLA-01', '2026-10-01', '2027-03-31'],
+      ['MAT-01', 'ALU-01', 'PLA-01', '2027-03-31'],
     );
 
     expect(row['externalId'], 'MAT-01');
@@ -42,6 +41,8 @@ void main() {
     expect(row['price'], isNull);
     expect(row['durationMonths'], isNull);
     expect(row['billingCycle'], isNull);
+    expect(row['startDate'], isNull);
+    expect(row['endDate'], '2027-03-31');
   });
 
   test('migration preview revision changes when mapping changes', () {

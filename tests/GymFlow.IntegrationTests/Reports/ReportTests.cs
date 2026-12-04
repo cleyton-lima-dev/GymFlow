@@ -7,6 +7,7 @@ using GymFlow.Domain.Enums;
 using GymFlow.Infrastructure.Data;
 using GymFlow.Infrastructure.Persistence.Repositories;
 using GymFlow.IntegrationTests.Dashboard;
+using Microsoft.EntityFrameworkCore;
 
 namespace GymFlow.IntegrationTests.Reports;
 
@@ -22,6 +23,96 @@ public sealed class ReportTests
 
     [DashboardPostgresFact]
     public Task PostgreSql_AllReports_IsolateRelationshipsFinancialDatesAndRecordedPresence() => VerifyReports(true);
+
+    [Fact]
+    public Task UnverifiedHistoricalCharges_AreVisibleButExcludedFromDebtAndRevenue() => VerifyUnverified(false);
+
+    [DashboardPostgresFact]
+    public Task PostgreSql_UnverifiedHistoricalCharges_AreVisibleButExcludedFromDebtAndRevenue() => VerifyUnverified(true);
+
+    private static async Task VerifyUnverified(bool postgres)
+    {
+        await using var database = await DashboardTestDatabase.CreateAsync(postgres);
+        var db = database.Context;
+        var gym = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var student = Student(db, gym, "Synthetic overlapping contracts");
+        var paidEnrollment = Enrollment(db, student, gym);
+        Charge(db, paidEnrollment, 80, ChargeStatus.Paid, Today, paid: 80, paidAt: From);
+        var verifiedEnrollment = Enrollment(db, student, gym);
+        Charge(db, verifiedEnrollment, 50, ChargeStatus.Pending, Today.AddDays(-1));
+        var historicalEnrollment = Enrollment(db, student, gym);
+        historicalEnrollment.Status = EnrollmentStatus.PendingPayment;
+        var historical = new Charge
+        {
+            Id = Guid.NewGuid(), Enrollment = historicalEnrollment, Amount = 90,
+            DueDate = Today.AddDays(-1), Status = ChargeStatus.Pending,
+            Origin = ChargeOrigin.Migration, PaymentOrigin = PaymentOrigin.None,
+            VerificationStatus = ChargeVerificationStatus.Unverified
+        };
+        db.Charges.Add(historical);
+        var expiredEnrollment = Enrollment(db, student, gym);
+        expiredEnrollment.EndDate = Today.AddDays(-1);
+        expiredEnrollment.Status = EnrollmentStatus.Expired;
+        var expired = new Charge
+        {
+            Id = Guid.NewGuid(), Enrollment = expiredEnrollment, Amount = 70,
+            DueDate = Today.AddDays(-2), Status = ChargeStatus.Pending,
+            Origin = ChargeOrigin.Migration, PaymentOrigin = PaymentOrigin.None,
+            VerificationStatus = ChargeVerificationStatus.Unverified
+        };
+        db.Charges.Add(expired);
+        db.FinancialAuditLogs.Add(new FinancialAuditLog
+        {
+            Id = Guid.NewGuid(), GymId = gym, ActorUserId = student.User!.Id,
+            ActorUser = student.User, EntityType = nameof(Charge), EntityId = historical.Id,
+            Action = FinancialAuditAction.PaymentConfirmed,
+            PreviousValues = "{}", NewValues = "{}", OccurredAt = From
+        });
+        var foreign = Student(db, other, "Other gym synthetic");
+        Charge(db, Enrollment(db, foreign, other), 1000, ChargeStatus.Pending, Today.AddDays(-1));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var dashboard = await new DashboardRepository(db).GetAsync(gym, Today, From, Until, default);
+        Assert.Equal(130m, dashboard.ExpectedRevenue);
+        Assert.Equal(80m, dashboard.ReceivedRevenue);
+        Assert.Equal(1, dashboard.OverdueCharges);
+        Assert.Equal(50m, dashboard.OverdueAmount);
+
+        var repo = new ReportRepository(db);
+        var context = new ReportContext(Today, Zone, From, Until);
+        ReportQuery Query(string view = "charges", string? status = null) => new()
+        { FromDate = new(2026, 10, 1), ToDate = new(2026, 10, 31), View = view, Status = status };
+        var all = await repo.GetAsync(gym, "financial", Query(), context, false, default);
+        Assert.Equal(4, all.TotalCount);
+        Assert.Equal("130,00", all.Totals["Líquido não cancelado (R$)"]);
+        Assert.Equal("80,00", all.Totals["Recebido das cobranças selecionadas (R$)"]);
+        Assert.Equal("50,00", all.Totals["Vencido (R$)"]);
+        var unverified = await repo.GetAsync(gym, "financial", Query(status: "unverified"), context, false, default);
+        Assert.Equal(2, unverified.TotalCount);
+        var viaService = await new ReportService(repo, new Zones(), new Clock())
+            .GetAsync(gym, "financial", Query(status: "unverified"));
+        Assert.Equal(2, viaService.TotalCount);
+        Assert.All(unverified.Rows, row => Assert.Equal("Financeiro não verificado", row[8]));
+        Assert.Contains(unverified.Rows, row => row[0] == historical.Id.ToString());
+        Assert.Contains(unverified.Rows, row => row[0] == expired.Id.ToString());
+        Assert.Equal("0,00", unverified.Totals["Líquido não cancelado (R$)"]);
+        Assert.Equal(1, (await repo.GetAsync(gym, "financial", Query("overdue"), context, false, default)).TotalCount);
+        Assert.Equal(1, (await repo.GetAsync(gym, "financial", Query(status: "overdue"), context, false, default)).TotalCount);
+        Assert.Equal(1, (await repo.GetAsync(gym, "financial", Query("revenue"), context, false, default)).TotalCount);
+        Assert.Equal(1, (await repo.GetAsync(gym, "financial", Query("payments"), context, false, default)).TotalCount);
+
+        var persisted = await db.Charges.AsNoTracking().SingleAsync(c => c.Id == historical.Id);
+        Assert.Equal(ChargeStatus.Pending, persisted.Status);
+        Assert.Equal(ChargeOrigin.Migration, persisted.Origin);
+        Assert.Equal(ChargeVerificationStatus.Unverified, persisted.VerificationStatus);
+        Assert.Null(persisted.PaidAmount);
+        Assert.Null(persisted.PaidAt);
+        Assert.Equal(EnrollmentStatus.PendingPayment,
+            (await db.Enrollments.AsNoTracking().SingleAsync(e => e.Id == historicalEnrollment.Id)).Status);
+        Assert.Equal(1, await db.FinancialAuditLogs.AsNoTracking().CountAsync(a => a.EntityId == historical.Id));
+    }
 
     private static async Task VerifyReports(bool postgres)
     {

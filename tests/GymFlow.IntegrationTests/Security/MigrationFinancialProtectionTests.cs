@@ -248,6 +248,8 @@ public partial class TenantEnrollmentAccessTests
         var preview = await PreviewFinancialRow(client, sessionId, "new-charge-id", target.StudentExternalId,
             target.EnrollmentExternalId, "Unverified");
         Assert.False(preview.Row.GetProperty("isValid").GetBoolean());
+        Assert.Equal("historicalFinancialUpdate",
+            preview.Row.GetProperty("values").GetProperty("classification").GetString());
         Assert.Equal(HttpStatusCode.NoContent, (await ConfirmFinancialRow(client, sessionId, preview.BatchId,
             preview.Row.GetProperty("rowNumber").GetInt32(), "UseFinancialFile")).StatusCode);
         var release = await client.PostAsJsonAsync($"/api/migrations/{sessionId}/release", new { });

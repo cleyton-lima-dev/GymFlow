@@ -33,6 +33,7 @@ public class StudentAccessService
             return false;
 
         return !_erpPolicy.IsEnabled(gymId) ||
+            _erpPolicy.AllowsStudentAppAccessWithoutValidEnrollment(gymId) ||
             await HasActiveEnrollmentForStudentAsync(student.Id, gymId);
     }
 
