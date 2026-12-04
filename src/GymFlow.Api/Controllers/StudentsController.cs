@@ -10,6 +10,7 @@ using GymFlow.Infrastructure.Data;
 using Microsoft.EntityFrameworkCore;
 using System.Security.Cryptography;
 using System.Text;
+using GymFlow.Api.Services;
 
 
 namespace GymFlow.Api.Controllers;
@@ -24,19 +25,51 @@ public class StudentsController : ControllerBase
     private readonly ErpMetadataAccess _erpMetadata;
     private readonly GymMaintenanceService _maintenance;
     private readonly AppDbContext _db;
+    private readonly StudentAccessRecoveryService _recovery;
 
     public StudentsController(
     StudentService studentService,
     EnrollmentService enrollmentService,
     ErpMetadataAccess erpMetadata,
     GymMaintenanceService maintenance,
-    AppDbContext db)
+    AppDbContext db,
+    StudentAccessRecoveryService recovery)
     {
         _studentService = studentService;
         _enrollmentService = enrollmentService;
         _erpMetadata = erpMetadata;
         _maintenance = maintenance;
         _db = db;
+        _recovery = recovery;
+    }
+
+    [Authorize(Roles = "Admin")]
+    [EnableRateLimiting("login")]
+    [HttpPost("{id:guid}/access-recovery")]
+    public async Task<IActionResult> IssueAccessRecovery(Guid id, CancellationToken cancellationToken)
+    {
+        if (!TryGetGymId(out var gymId) || !TryGetUserId(out var adminId)) return Unauthorized();
+        Response.Headers.CacheControl = "no-store";
+        var issued = await _recovery.IssueAsync(gymId, id, adminId, cancellationToken);
+        return issued is null ? NotFound() : Ok(new { token = issued.Value.Token, expiresAt = issued.Value.ExpiresAt });
+    }
+
+    [AllowAnonymous]
+    [EnableRateLimiting("login")]
+    [HttpPost("access-recovery/redeem")]
+    public async Task<IActionResult> RedeemAccessRecovery(
+        RedeemStudentAccessRequest request, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "no-store";
+        try
+        {
+            return await _recovery.RedeemAsync(request.Token, request.Password, cancellationToken)
+                ? NoContent() : BadRequest(new { message = "Link inválido ou expirado." });
+        }
+        catch (ArgumentException)
+        {
+            return BadRequest(new { message = "Senha inválida." });
+        }
     }
 
     [Authorize(Roles = "Admin")]

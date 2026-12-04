@@ -11,6 +11,28 @@ class StudentsService {
 
   final ApiClient _apiClient;
 
+  Future<({String token, DateTime expiresAt})> issueAccessRecovery(
+    String studentId,
+  ) async {
+    final response = await _apiClient.post(
+      'api/students/$studentId/access-recovery',
+      body: const {},
+    );
+    if (response is! Map ||
+        response['token'] is! String ||
+        response['expiresAt'] is! String) {
+      throw const FormatException('Invalid access recovery response.');
+    }
+    final token = response['token'] as String;
+    if (token.isEmpty) {
+      throw const FormatException('Invalid access recovery response.');
+    }
+    return (
+      token: token,
+      expiresAt: DateTime.parse(response['expiresAt'] as String),
+    );
+  }
+
   Future<String?> setAppAccess(
     String studentId,
     bool enabled, {
@@ -18,10 +40,7 @@ class StudentsService {
   }) async {
     final response = await _apiClient.post(
       'api/students/$studentId/app-access',
-      body: {
-        'enabled': enabled,
-        if (email != null) 'email': email.trim(),
-      },
+      body: {'enabled': enabled, if (email != null) 'email': email.trim()},
     );
     if (response is! Map) {
       throw const FormatException('Invalid app access response.');

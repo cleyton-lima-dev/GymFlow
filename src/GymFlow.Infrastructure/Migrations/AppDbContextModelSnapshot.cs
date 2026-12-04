@@ -1142,6 +1142,24 @@ namespace GymFlow.Infrastructure.Migrations
                     b.ToTable("Students", (string)null);
                 });
 
+            modelBuilder.Entity("GymFlow.Domain.Entities.StudentAccessRecovery", b =>
+                {
+                    b.Property<Guid>("Id").ValueGeneratedOnAdd().HasColumnType("uuid");
+                    b.Property<DateTime?>("ConsumedAt").HasColumnType("timestamp with time zone");
+                    b.Property<DateTime>("ExpiresAt").HasColumnType("timestamp with time zone");
+                    b.Property<Guid>("GymId").HasColumnType("uuid");
+                    b.Property<Guid>("IssuedByAdminId").HasColumnType("uuid");
+                    b.Property<DateTime>("IssuedAt").HasColumnType("timestamp with time zone");
+                    b.Property<DateTime?>("RevokedAt").HasColumnType("timestamp with time zone");
+                    b.Property<Guid>("StudentId").HasColumnType("uuid");
+                    b.Property<string>("TokenHash").IsRequired().HasMaxLength(64).HasColumnType("character varying(64)");
+                    b.Property<Guid>("UserId").HasColumnType("uuid");
+                    b.HasKey("Id");
+                    b.HasIndex("TokenHash").IsUnique();
+                    b.HasIndex("GymId", "StudentId", "IssuedAt");
+                    b.ToTable("StudentAccessRecoveries", (string)null);
+                });
+
             modelBuilder.Entity("GymFlow.Domain.Entities.StudentImportBatch", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1254,6 +1272,9 @@ namespace GymFlow.Infrastructure.Migrations
 
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<long>("CredentialVersion")
+                        .HasColumnType("bigint");
 
                     b.Property<string>("Email")
                         .IsRequired()

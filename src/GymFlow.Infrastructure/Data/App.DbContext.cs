@@ -20,6 +20,7 @@ public class AppDbContext : DbContext
     public DbSet<GymMaintenanceState> GymMaintenanceStates => Set<GymMaintenanceState>();
     public DbSet<GymMaintenanceAuditLog> GymMaintenanceAuditLogs => Set<GymMaintenanceAuditLog>();
     public DbSet<Student> Students { get; set; }
+    public DbSet<StudentAccessRecovery> StudentAccessRecoveries => Set<StudentAccessRecovery>();
     public DbSet<StudentImportBatch> StudentImportBatches => Set<StudentImportBatch>();
     public DbSet<MigrationSession> MigrationSessions => Set<MigrationSession>();
     public DbSet<MigrationBatch> MigrationBatches => Set<MigrationBatch>();
