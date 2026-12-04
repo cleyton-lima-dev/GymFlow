@@ -18,18 +18,18 @@ public sealed class DashboardRepository(AppDbContext context) : IDashboardReposi
         var expiring = today.AddDays(15);
         var charges = context.Charges.AsNoTracking().Where(c =>
             c.Enrollment.Student.GymId == gymId && c.Enrollment.Plan.GymId == gymId);
-        // Expected: non-cancelled charges due this month, net of recorded discounts.
-        // Received: actual PaidAmount paid this local month, independently of due date.
+        // Expected: verified, non-cancelled charges due this month, net of discounts.
+        // Received: verified Avelri payments this local month, independently of due date.
         var money = await charges.GroupBy(_ => 1).Select(g => new
         {
-            Expected = g.Sum(c => c.Status != ChargeStatus.Cancelled && c.DueDate >= start && c.DueDate < end
+            Expected = g.Sum(c => c.VerificationStatus == ChargeVerificationStatus.Verified && c.Status != ChargeStatus.Cancelled && c.DueDate >= start && c.DueDate < end
                 ? c.Amount - c.DiscountAmount : 0m),
-            Received = g.Sum(c => c.Status == ChargeStatus.Paid && c.PaymentOrigin == PaymentOrigin.Avelri && c.PaidAt >= paidFromUtc && c.PaidAt < paidUntilUtc
+            Received = g.Sum(c => c.VerificationStatus == ChargeVerificationStatus.Verified && c.Status == ChargeStatus.Paid && c.PaymentOrigin == PaymentOrigin.Avelri && c.PaidAt >= paidFromUtc && c.PaidAt < paidUntilUtc
                 ? c.PaidAmount ?? 0m : 0m),
-            Overdue = g.Count(c => c.Status == ChargeStatus.Overdue ||
-                (c.Status == ChargeStatus.Pending && c.DueDate < today)),
-            OverdueAmount = g.Sum(c => c.Status == ChargeStatus.Overdue ||
-                (c.Status == ChargeStatus.Pending && c.DueDate < today) ? c.Amount - c.DiscountAmount : 0m)
+            Overdue = g.Count(c => c.VerificationStatus == ChargeVerificationStatus.Verified && (c.Status == ChargeStatus.Overdue ||
+                (c.Status == ChargeStatus.Pending && c.DueDate < today))),
+            OverdueAmount = g.Sum(c => c.VerificationStatus == ChargeVerificationStatus.Verified && (c.Status == ChargeStatus.Overdue ||
+                (c.Status == ChargeStatus.Pending && c.DueDate < today)) ? c.Amount - c.DiscountAmount : 0m)
         }).SingleOrDefaultAsync(cancellationToken);
 
         var enrollments = await context.Enrollments.AsNoTracking().Where(e =>

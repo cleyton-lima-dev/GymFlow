@@ -11,6 +11,36 @@ public class ConfigurationGymErpPolicyTests
         using var json = new MemoryStream(System.Text.Encoding.UTF8.GetBytes("{\"GymFeatures\":{}}"));
         var policy = new ConfigurationGymErpPolicy(new ConfigurationBuilder().AddJsonStream(json).Build());
         Assert.False(policy.IsEnabled(Guid.NewGuid()));
+        Assert.False(policy.AllowsStudentAppAccessWithoutValidEnrollment(Guid.NewGuid()));
+    }
+
+    [Fact]
+    public void TemporaryStudentAppOverride_IsExplicitAndTenantScoped()
+    {
+        var acPowerGym = Guid.NewGuid();
+        var otherGym = Guid.NewGuid();
+        var policy = Create(new()
+        {
+            [$"GymFeatures:{acPowerGym:D}:ErpEnabled"] = "true",
+            [$"GymFeatures:{acPowerGym:D}:TemporaryStudentAppAccessWithoutValidEnrollment"] = "true",
+            [$"GymFeatures:{otherGym:D}:ErpEnabled"] = "true"
+        });
+
+        Assert.True(policy.AllowsStudentAppAccessWithoutValidEnrollment(acPowerGym));
+        Assert.False(policy.AllowsStudentAppAccessWithoutValidEnrollment(otherGym));
+        Assert.False(policy.AllowsStudentAppAccessWithoutValidEnrollment(Guid.NewGuid()));
+    }
+
+    [Theory]
+    [InlineData("yes")]
+    [InlineData("1")]
+    [InlineData(null)]
+    public void InvalidTemporaryStudentAppOverrideFailsClosed(string? value)
+    {
+        Assert.Throws<InvalidOperationException>(() => Create(new()
+        {
+            [$"GymFeatures:{Guid.NewGuid():D}:TemporaryStudentAppAccessWithoutValidEnrollment"] = value
+        }));
     }
 
     [Fact]
@@ -115,5 +145,7 @@ public class ConfigurationGymErpPolicyTests
     {
         var gym = Guid.NewGuid();
         Assert.True(Create(new() { [$"GymFeatures:{gym:D}:erpenabled"] = "true" }).IsEnabled(gym));
+        Assert.True(Create(new() { [$"GymFeatures:{gym:D}:temporarystudentappaccesswithoutvalidenrollment"] = "true" })
+            .AllowsStudentAppAccessWithoutValidEnrollment(gym));
     }
 }

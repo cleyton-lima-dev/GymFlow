@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using GymFlow.Application.DTOs.Migrations;
 using GymFlow.Application.Interfaces.Time;
 using GymFlow.Domain.Entities;
@@ -59,10 +60,23 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
             throw new ArgumentException("Um campo excede o limite seguro de tamanho.");
 
         var records = request.Rows.Select(Normalize).ToList();
-        var duplicateKeys = records.Where(row => row.ExternalId is not null)
+        var normalizedEnrollments = request.EntityType == MigrationEntityType.Enrollments
+            ? await MaterializeEnrollmentSnapshotsAsync(session, records, token, reconstructStart: true)
+            : ((List<NormalizedMigrationRow> Rows, IReadOnlyDictionary<int, IReadOnlyList<string>> Errors)?)null;
+        var fingerprintRows = normalizedEnrollments is { } normalized
+            ? records.Zip(normalized.Rows, (input, row) => input with
+                {
+                    ExternalId = row.ExternalId,
+                    GeneratedExternalId = row.GeneratedExternalId,
+                    StartDate = row.StartDate,
+                    StartDateSource = row.StartDateSource,
+                    StartDateReconstructionRequested = row.StartDateReconstructionRequested
+                }).ToList()
+            : records;
+        var duplicateKeys = fingerprintRows.Where(row => row.ExternalId is not null)
             .GroupBy(row => row.ExternalId!, StringComparer.Ordinal)
             .Where(group => group.Count() > 1).Select(group => group.Key).ToHashSet(StringComparer.Ordinal);
-        var fingerprint = Fingerprint(request.EntityType, records);
+        var fingerprint = Fingerprint(request.EntityType, fingerprintRows);
         var existingBatch = await db.MigrationBatches.AsNoTracking().SingleOrDefaultAsync(batch =>
             batch.MigrationSessionId == sessionId && batch.EntityType == request.EntityType && batch.Fingerprint == fingerprint, token);
         if (existingBatch is not null)
@@ -98,14 +112,14 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
                 }
             }
             if (existingBatch.Status == MigrationBatchStatus.Previewed &&
-                (request.EntityType == MigrationEntityType.Enrollments && HasStaleEnrollmentSnapshotErrors(existingBatch) ||
+                (request.EntityType == MigrationEntityType.Enrollments ||
                  request.EntityType == MigrationEntityType.Charges))
             {
                 List<NormalizedMigrationRow> refreshedPayloadRows;
                 IReadOnlyDictionary<int, IReadOnlyList<string>> refreshedErrors;
                 if (request.EntityType == MigrationEntityType.Enrollments)
                 {
-                    var materialized = await MaterializeEnrollmentSnapshotsAsync(session, records, token);
+                    var materialized = normalizedEnrollments!.Value;
                     refreshedPayloadRows = materialized.Rows;
                     refreshedErrors = materialized.Errors;
                 }
@@ -146,7 +160,7 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
         IReadOnlyDictionary<int, IReadOnlyList<string>> contextErrors = new Dictionary<int, IReadOnlyList<string>>();
         if (request.EntityType == MigrationEntityType.Enrollments)
         {
-            var materialized = await MaterializeEnrollmentSnapshotsAsync(session, records, token);
+            var materialized = normalizedEnrollments!.Value;
             records = materialized.Rows;
             contextErrors = materialized.Errors;
         }
@@ -467,7 +481,8 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
                     ? action.TargetId!.Value
                     : await CreateTargetAsync(gymId, batch.EntityType, row, action, targetIds, localToday, token);
                 ValidateLinkedTarget(batch.EntityType, targetId, gymId);
-                await ValidateResolvedOwnershipAsync(gymId, batch.EntityType, row, targetId, targetIds, token);
+                await ValidateResolvedOwnershipAsync(gymId, batch.EntityType, row, targetId, targetIds, token,
+                    validateLinkedPeriod: action.Action == "LinkExisting");
                 targetIds.Add(refKey, targetId);
                 referenceRows.Add(new MigrationExternalReference
                 {
@@ -483,7 +498,7 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
                     action.ReviewedByUserId, action.ReviewedAt,
                     batch.EntityType == MigrationEntityType.Students ? id :
                     row.StudentExternalId is not null && targetIds.TryGetValue((MigrationEntityType.Students, row.StudentExternalId), out var owner)
-                        ? owner : null, requiredHumanReview);
+                        ? owner : null, requiredHumanReview, row.HistoricalEvidenceSha256, row.StartDateSource);
             }
             batchResults[batch.Id] = rows;
             sessionResults.AddRange(rows);
@@ -516,7 +531,8 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
         .ExecuteDeleteAsync(token);
 
     private async Task<(List<NormalizedMigrationRow> Rows, IReadOnlyDictionary<int, IReadOnlyList<string>> Errors)>
-        MaterializeEnrollmentSnapshotsAsync(MigrationSession session, List<NormalizedMigrationRow> records, CancellationToken token)
+        MaterializeEnrollmentSnapshotsAsync(MigrationSession session, List<NormalizedMigrationRow> records,
+            CancellationToken token, bool reconstructStart = false)
     {
         var studentIdentities = await ResolveStudentIdentitiesAsync(session, token);
         var terms = new Dictionary<string, PlanTerms>(StringComparer.Ordinal);
@@ -572,28 +588,97 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
                 ? identity : null;
             if (studentKey is null)
                 rowErrors.Add("Aluno externo não localizado em vínculo anterior ou lote confirmado desta academia e origem.");
-            var resolvedRow = row with { ResolvedStudentKey = studentKey };
+            var resolvedRow = row with
+            {
+                ResolvedStudentKey = studentKey,
+                StartDateReconstructionRequested = reconstructStart && row.StartDate is null
+                    ? true : row.StartDateReconstructionRequested,
+                GeneratedExternalId = reconstructStart && row.ExternalId is null
+                    ? true : row.GeneratedExternalId
+            };
             if (row.PlanExternalId is null || !terms.TryGetValue(row.PlanExternalId, out var planTerms))
             {
                 rowErrors.Add("Plano externo não localizado em vínculo anterior ou lote confirmado desta academia e origem.");
                 errors[row.RowNumber] = rowErrors;
                 return resolvedRow;
             }
-            if (rowErrors.Count != 0) errors[row.RowNumber] = rowErrors;
-            return resolvedRow with
+            resolvedRow = resolvedRow with
             {
                 Name = row.Name ?? planTerms.Name,
                 Price = row.Price ?? planTerms.Price,
                 DurationMonths = row.DurationMonths ?? planTerms.DurationMonths,
                 BillingCycle = row.BillingCycle ?? planTerms.BillingCycle
             };
+            if (resolvedRow.StartDateReconstructionRequested == true || row.StartDateSource is not null)
+            {
+                if (!int.TryParse(resolvedRow.DurationMonths, NumberStyles.None, CultureInfo.InvariantCulture, out var months) ||
+                    months <= 0 ||
+                    !int.TryParse(planTerms.DurationMonths, NumberStyles.None, CultureInfo.InvariantCulture, out var planMonths) ||
+                    months != planMonths)
+                    rowErrors.Add("A duração contratual deve ser conhecida e coincidir com o plano para reconstruir o início.");
+                else if (!DateOnly.TryParseExact(row.EndDate, DateFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var end) ||
+                    months > (end.Year - 1) * 12 + end.Month - 1)
+                    rowErrors.Add("O término contratual não permite reconstruir o início.");
+                else
+                {
+                    var start = end.AddMonths(-months).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    if (row.StartDateSource is null)
+                        resolvedRow = resolvedRow with
+                        {
+                            StartDate = start,
+                            StartDateSource = "endDateMinusDurationMonths",
+                            StartDateReconstructionRequested = null
+                        };
+                    else if (row.StartDate != start)
+                        rowErrors.Add("O início reconstruído diverge das condições contratuais. Gere uma nova prévia.");
+                }
+            }
+            resolvedRow = resolvedRow with { ResolvedPlanId = planTerms.PlanId };
+            if (resolvedRow.GeneratedExternalId == true ||
+                row.ExternalId?.StartsWith(EnrollmentKeyPrefix, StringComparison.Ordinal) == true)
+            {
+                var cycleIdentity = GetEnrollmentIdentity(resolvedRow);
+                if (cycleIdentity is null)
+                    rowErrors.Add("Para gerar o ID da matrícula, vincule primeiro aluno e plano e informe um intervalo contratual válido.");
+                else
+                {
+                    var key = EnrollmentKey(session, cycleIdentity.Value);
+                    if (row.ExternalId is not null && row.ExternalId != key)
+                        rowErrors.Add("O ID determinístico diverge do aluno, plano ou intervalo contratual. Revise antes de continuar.");
+                    else
+                        resolvedRow = resolvedRow with { ExternalId = key, GeneratedExternalId = true };
+                }
+            }
+            if (rowErrors.Count != 0) errors[row.RowNumber] = rowErrors;
+            return resolvedRow;
         }).ToList();
         return (materializedRows, errors);
     }
 
     private static PlanTerms PlanTermsFromEntity(Plan plan) => new(plan.Name,
         plan.Price.ToString("0.00", CultureInfo.InvariantCulture),
-        plan.DurationMonths.ToString(CultureInfo.InvariantCulture), plan.BillingCycle.ToString());
+        plan.DurationMonths.ToString(CultureInfo.InvariantCulture), plan.BillingCycle.ToString(), plan.Id);
+
+    private const string EnrollmentKeyPrefix = "cycle-v1-";
+
+    private static EnrollmentIdentity? GetEnrollmentIdentity(NormalizedMigrationRow row)
+    {
+        const string prefix = "student:";
+        if (row.ResolvedPlanId is not { } plan ||
+            row.ResolvedStudentKey is not { } studentKey || !studentKey.StartsWith(prefix, StringComparison.Ordinal) ||
+            !Guid.TryParseExact(studentKey[prefix.Length..], "D", out var student) ||
+            !DateOnly.TryParseExact(row.StartDate, DateFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var start) ||
+            !DateOnly.TryParseExact(row.EndDate, DateFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var end) ||
+            start >= end)
+            return null;
+        return new(student, plan, start, end);
+    }
+
+    private static string EnrollmentKey(MigrationSession session, EnrollmentIdentity identity) =>
+        EnrollmentKeyPrefix + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            Serialize(new[] { session.GymId.ToString("D"), session.SourceNamespace, identity.StudentId.ToString("D"),
+                identity.PlanId.ToString("D"), identity.Start.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                identity.End.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) })))).ToLowerInvariant();
 
     // External IDs are opaque, case-sensitive keys within the session's tenant/source.
     // A staged creation has no StudentId yet; it must not merge with another creation.
@@ -741,6 +826,9 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
             var knownCharge = row.ExternalId is not null && chargeRefs.TryGetValue(row.ExternalId, out var priorCharge)
                 ? (Guid?)priorCharge : null;
             var isNoOp = knownCharge is not null && knownCharge == binding?.ChargeId;
+            if (isNoOp && TryChargeState(binding?.ChargeState, out var currentState) &&
+                TryChargeState(row.ChargeState, out var requestedState) && currentState != requestedState)
+                messages.Add("O alias financeiro já aplicado aponta para um estado diferente. Revise a evidência em uma nova linha com identificador próprio.");
             if (knownCharge is not null && !isNoOp)
                 messages.Add("O identificador externo desta cobrança já está vinculado a outra matrícula/cobrança. O alias não pode ser redirecionado.");
             if (binding is not null && GetFinancialTargetKey(binding, row) is { } targetKey)
@@ -842,14 +930,6 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
     private sealed record ChargeBinding(Guid? EnrollmentId, string StudentKey, string? ChargeState, Guid? ChargeId);
     private sealed record FinancialTarget(Guid EnrollmentId, Guid StudentId, EnrollmentStatus Status, Charge? Charge);
 
-    private static bool HasStaleEnrollmentSnapshotErrors(MigrationBatch batch) =>
-        Deserialize<List<MigrationPreviewRow>>(batch.PreviewJson).Any(row => row.Errors.Any(error =>
-            error.Contains("Plano externo não localizado", StringComparison.Ordinal) ||
-            error.Contains("Aluno externo não localizado", StringComparison.Ordinal) ||
-            error.Contains("Preço/valor contratado", StringComparison.Ordinal) ||
-            error.Contains("Duração em meses inválida", StringComparison.Ordinal) ||
-            error.Contains("Ciclo de cobrança inválido", StringComparison.Ordinal) ||
-            error.Contains("Nome do plano no snapshot contratual obrigatório", StringComparison.Ordinal)));
 
     private async Task<List<MigrationPreviewRow>> BuildPreviewAsync(MigrationSession session,
         MigrationEntityType entityType, List<NormalizedMigrationRow> records, HashSet<string> duplicateKeys,
@@ -859,6 +939,38 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
         var linked = await db.MigrationExternalReferences.AsNoTracking().Where(reference =>
                 reference.GymId == session.GymId && reference.SourceNamespace == session.SourceNamespace && reference.EntityType == entityType)
             .ToDictionaryAsync(reference => reference.ExternalId, token);
+        var reconstructedTargets = entityType == MigrationEntityType.Enrollments
+            ? records.Where(row => row.ExternalId is not null && linked.ContainsKey(row.ExternalId))
+                .Select(row => linked[row.ExternalId!].TargetEntityId).Distinct().ToArray()
+            : [];
+        var linkedPeriods = reconstructedTargets.Length == 0 ? null : await db.Enrollments.AsNoTracking()
+            .Where(item => reconstructedTargets.Contains(item.Id) && item.Student.GymId == session.GymId && item.Plan.GymId == session.GymId)
+            .Select(item => new { item.Id, item.StudentId, item.PlanId, item.StartDate, item.EndDate,
+                item.PlanPrice, item.PlanDurationMonths, item.PlanBillingCycle })
+            .ToDictionaryAsync(item => item.Id, token);
+        bool NeedsCycleMatch(NormalizedMigrationRow row) => row.GeneratedExternalId == true ||
+            row.ExternalId is { } alias && !linked.ContainsKey(alias);
+        var identities = entityType == MigrationEntityType.Enrollments
+            ? records.Where(NeedsCycleMatch).Select(GetEnrollmentIdentity).OfType<EnrollmentIdentity>().ToHashSet()
+            : [];
+        var studentIds = identities.Select(identity => identity.StudentId).Distinct().ToArray();
+        var planIds = identities.Select(identity => identity.PlanId).Distinct().ToArray();
+        var earliest = identities.Count == 0 ? default : identities.Min(identity => identity.Start);
+        var latest = identities.Count == 0 ? default : identities.Max(identity => identity.End);
+        var existingCycles = identities.Count == 0
+            ? []
+            : await db.Enrollments.AsNoTracking().Where(item =>
+                    item.Student.GymId == session.GymId && item.Plan.GymId == session.GymId &&
+                    studentIds.Contains(item.StudentId) && item.StartDate < latest && item.EndDate > earliest &&
+                    (planIds.Contains(item.PlanId) || item.Status == EnrollmentStatus.Active ||
+                     item.Status == EnrollmentStatus.PendingPayment))
+                .Select(item => new { item.Id, item.StudentId, item.PlanId, item.StartDate, item.EndDate,
+                    item.PlanPrice, item.PlanDurationMonths, item.PlanBillingCycle, item.Status })
+                .ToListAsync(token);
+        var matchedCycles = existingCycles.ToLookup(item =>
+            new EnrollmentIdentity(item.StudentId, item.PlanId, item.StartDate, item.EndDate));
+        var activeCycles = existingCycles.Where(item =>
+            item.Status is EnrollmentStatus.Active or EnrollmentStatus.PendingPayment).ToLookup(item => item.StudentId);
         var existingStudents = entityType == MigrationEntityType.Students
             ? await db.Students.AsNoTracking().Where(student => student.GymId == session.GymId)
                 .OrderBy(student => student.Id)
@@ -886,6 +998,33 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
                 candidates.Add(new(prior.TargetEntityId, null, "Vínculo existente", "Este identificador já foi liberado anteriormente.", false));
                 if (entityType == MigrationEntityType.Students && existingStudents.All(student => student.Id != prior.TargetEntityId))
                     errors.Add("O alias de aluno possui destino inexistente ou fora desta academia. Corrija o vínculo antes de continuar.");
+                if (entityType == MigrationEntityType.Enrollments && errors.Count == 0 &&
+                    (linkedPeriods is null || !linkedPeriods.TryGetValue(prior.TargetEntityId, out var period) ||
+                     row.ResolvedStudentKey != StudentKey(period.StudentId) || row.ResolvedPlanId != period.PlanId ||
+                     period.StartDate != ParseDate(row.StartDate!) || period.EndDate != ParseDate(row.EndDate!) ||
+                     period.PlanPrice != ParseMoney(row.Price!) || period.PlanDurationMonths != int.Parse(row.DurationMonths!, CultureInfo.InvariantCulture) ||
+                     period.PlanBillingCycle != ParseBillingCycle(row.BillingCycle)))
+                    errors.Add("As condições contratuais divergem da matrícula vinculada. Revise sem alterar o vínculo existente.");
+            }
+            if (entityType == MigrationEntityType.Enrollments && errors.Count == 0 && NeedsCycleMatch(row) &&
+                GetEnrollmentIdentity(row) is { } identity)
+            {
+                var matches = matchedCycles[identity].ToList();
+                if (matches.Count > 1)
+                    errors.Add("Há mais de uma matrícula com este aluno, plano e período. Revise a ambiguidade antes de continuar.");
+                else if (row.ExternalId is not null && !linked.ContainsKey(row.ExternalId) && matches.Count == 1)
+                {
+                    var match = matches[0];
+                    if (match.PlanPrice != ParseMoney(row.Price!) ||
+                        match.PlanDurationMonths != int.Parse(row.DurationMonths!, CultureInfo.InvariantCulture) ||
+                        match.PlanBillingCycle != ParseBillingCycle(row.BillingCycle))
+                        errors.Add("O ciclo existente tem condições contratuais diferentes. Revise antes de vincular.");
+                    candidates.Add(new(matches[0].Id, null, "Matrícula existente",
+                        "Mesmo aluno, plano e intervalo contratual. Confirme o vínculo para preservar a matrícula.", false));
+                }
+                else if (matches.Count == 0 && activeCycles[identity.StudentId].Any(item =>
+                    identity.Start < item.EndDate && identity.End > item.StartDate))
+                    errors.Add("O novo intervalo se sobrepõe a uma matrícula ativa ou pendente. Revise a vigência.");
             }
             if (errors.Count == 0 && entityType == MigrationEntityType.Students)
             {
@@ -996,6 +1135,25 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
             var rows = Deserialize<List<NormalizedMigrationRow>>(batch.PayloadJson);
             var decisions = Deserialize<List<MigrationRowDecision>>(batch.DecisionsJson).ToDictionary(item => item.RowNumber);
             var preview = Deserialize<List<MigrationPreviewRow>>(batch.PreviewJson).ToDictionary(item => item.RowNumber);
+            if (batch.EntityType == MigrationEntityType.Enrollments)
+            {
+                var selectedRows = rows.Where(row => decisions.TryGetValue(row.RowNumber, out var decision) &&
+                    decision.Action != "Ignore").ToList();
+                if (selectedRows.Count != 0)
+                {
+                    var refreshed = await MaterializeEnrollmentSnapshotsAsync(session, selectedRows, token);
+                    var current = await BuildPreviewAsync(session, batch.EntityType, refreshed.Rows,
+                        [], refreshed.Errors, token, batch.Id);
+                    try
+                    {
+                        ValidateDecisions(selectedRows.Select(row => decisions[row.RowNumber]).ToList(), current, batch.EntityType);
+                    }
+                    catch (ArgumentException error)
+                    {
+                        blockers.Add($"A revisão das matrículas mudou: {error.Message}");
+                    }
+                }
+            }
             foreach (var row in rows)
             {
                 if (!decisions.TryGetValue(row.RowNumber, out var decision))
@@ -1051,6 +1209,32 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
             }
         }
         blockers.AddRange(await GetPlanNameReleaseBlockersAsync(session, batches, token));
+        if (session.SourceNamespace == "actuar")
+        {
+            var usedEvidence = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var batch in batches.Where(batch => batch.Status != MigrationBatchStatus.Discarded &&
+                         batch.EntityType is MigrationEntityType.Enrollments or MigrationEntityType.Charges))
+            {
+                var decisions = Deserialize<List<MigrationRowDecision>>(batch.DecisionsJson)
+                    .ToDictionary(decision => decision.RowNumber);
+                foreach (var row in Deserialize<List<NormalizedMigrationRow>>(batch.PayloadJson))
+                {
+                    if (!decisions.TryGetValue(row.RowNumber, out var decision) || decision.Action == "Ignore" ||
+                        !TryChargeState(row.ChargeState, out var state) || state != ImportedChargeState.Paid)
+                        continue;
+                    if (batch.EntityType == MigrationEntityType.Enrollments)
+                    {
+                        blockers.Add($"Matrícula na linha {row.RowNumber}: recebimento histórico do Actuar deve ser revisado em lote financeiro separado.");
+                        continue;
+                    }
+                    var evidence = row.HistoricalEvidenceSha256;
+                    if (evidence is null || evidence.Length != 64 || evidence.Any(c => !Uri.IsHexDigit(c)))
+                        blockers.Add($"Situação financeira na linha {row.RowNumber}: falta hash SHA-256 da evidência transacional original.");
+                    else if (!usedEvidence.Add(evidence))
+                        blockers.Add($"Situação financeira na linha {row.RowNumber}: a mesma evidência foi atribuída a mais de um título.");
+                }
+            }
+        }
         foreach (var batch in batches.Where(batch => batch.EntityType == MigrationEntityType.Students && batch.Status == MigrationBatchStatus.Confirmed))
         {
             var rows = Deserialize<List<NormalizedMigrationRow>>(batch.PayloadJson);
@@ -1309,9 +1493,8 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
                     ?? throw new InvalidOperationException("O plano relacionado não pertence à academia desta sessão.");
                 var start = ParseDate(row.StartDate!);
                 var end = ParseDate(row.EndDate!);
-                var status = TryChargeState(row.ChargeState, out var chargeState) && chargeState == ImportedChargeState.Paid
-                    ? EnrollmentStatus.Active : EnrollmentStatus.PendingPayment;
-                if (end <= today) status = EnrollmentStatus.Expired;
+                var status = GetImportedEnrollmentStatus(end, today,
+                    TryChargeState(row.ChargeState, out var chargeState) && chargeState == ImportedChargeState.Paid);
                 var overlap = await db.Enrollments.AnyAsync(item => item.StudentId == studentId &&
                     (item.Status == EnrollmentStatus.Active || item.Status == EnrollmentStatus.PendingPayment) &&
                     start < item.EndDate && end > item.StartDate, token);
@@ -1375,7 +1558,8 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
                     ?? throw new InvalidOperationException("A matrícula relacionada ainda não possui cobrança.");
                 if (!TryChargeState(row.ChargeState, out var importedState))
                     throw new InvalidOperationException("A situação financeira atual é inválida.");
-                if (decision.FinancialStateResolution != "UseEnrollmentState")
+                TryChargeState(ChargeStateName(chargeToUpdate.Status, chargeToUpdate.VerificationStatus), out var currentState);
+                if (decision.FinancialStateResolution != "UseEnrollmentState" && currentState != importedState)
                 {
                     var blockReason = GetFinancialMutationBlockReason(linkedEnrollment.Status, chargeToUpdate.Origin,
                         chargeToUpdate.PaymentOrigin, chargeToUpdate.PaidAmount, chargeToUpdate.PaidAt,
@@ -1390,8 +1574,8 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
                     chargeToUpdate.PaidAmount = null;
                     chargeToUpdate.PaidAt = null;
                     chargeToUpdate.UpdatedAt = Now();
-                    linkedEnrollment.Status = linkedEnrollment.EndDate <= today ? EnrollmentStatus.Expired
-                        : isImportedPaid ? EnrollmentStatus.Active : EnrollmentStatus.PendingPayment;
+                    linkedEnrollment.Status = GetImportedEnrollmentStatus(
+                        linkedEnrollment.EndDate, today, isImportedPaid);
                     linkedEnrollment.UpdatedAt = Now();
                     await db.SaveChangesAsync(token);
                 }
@@ -1402,21 +1586,31 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
     }
 
     private async Task ValidateResolvedOwnershipAsync(Guid gymId, MigrationEntityType type, NormalizedMigrationRow row,
-        Guid targetId, Dictionary<(MigrationEntityType, string), Guid> references, CancellationToken token)
+        Guid targetId, Dictionary<(MigrationEntityType, string), Guid> references, CancellationToken token,
+        bool validateLinkedPeriod = false)
     {
         if (type is not (MigrationEntityType.Enrollments or MigrationEntityType.Charges)) return;
         if (row.StudentExternalId is null || !references.TryGetValue((MigrationEntityType.Students, row.StudentExternalId), out var studentId))
             throw new InvalidOperationException($"Linha {row.RowNumber}: o aluno externo do vínculo não foi resolvido nesta academia e origem.");
         var enrollment = type == MigrationEntityType.Enrollments
             ? await db.Enrollments.AsNoTracking().Where(item => item.Id == targetId && item.Student.GymId == gymId && item.Plan.GymId == gymId)
-                .Select(item => new { item.Id, item.StudentId, item.PlanId, ChargeId = item.Charge == null ? (Guid?)null : item.Charge.Id }).SingleOrDefaultAsync(token)
+                .Select(item => new { item.Id, item.StudentId, item.PlanId, item.StartDate, item.EndDate, ChargeId = item.Charge == null ? (Guid?)null : item.Charge.Id }).SingleOrDefaultAsync(token)
             : await db.Charges.AsNoTracking().Where(item => item.Id == targetId && item.Enrollment.Student.GymId == gymId && item.Enrollment.Plan.GymId == gymId)
-                .Select(item => new { Id = item.EnrollmentId, item.Enrollment.StudentId, item.Enrollment.PlanId, ChargeId = (Guid?)item.Id }).SingleOrDefaultAsync(token);
+                .Select(item => new { Id = item.EnrollmentId, item.Enrollment.StudentId, item.Enrollment.PlanId, item.Enrollment.StartDate, item.Enrollment.EndDate, ChargeId = (Guid?)item.Id }).SingleOrDefaultAsync(token);
         if (enrollment is null || enrollment.StudentId != studentId)
             throw new InvalidOperationException($"Linha {row.RowNumber}: o aluno canônico não corresponde à matrícula/cobrança vinculada.");
         if (type == MigrationEntityType.Enrollments && (row.PlanExternalId is null ||
                 !references.TryGetValue((MigrationEntityType.Plans, row.PlanExternalId), out var planId) || enrollment.PlanId != planId))
             throw new InvalidOperationException($"Linha {row.RowNumber}: o plano externo não corresponde à matrícula vinculada.");
+        if (type == MigrationEntityType.Enrollments &&
+            (row.StartDateSource is not null || row.GeneratedExternalId == true || validateLinkedPeriod) &&
+            (enrollment.StartDate != ParseDate(row.StartDate!) || enrollment.EndDate != ParseDate(row.EndDate!)))
+            throw new InvalidOperationException($"Linha {row.RowNumber}: o intervalo contratual diverge da matrícula vinculada.");
+        if (type == MigrationEntityType.Enrollments && validateLinkedPeriod &&
+            await db.Enrollments.AsNoTracking().AnyAsync(item => item.Id != targetId &&
+                item.StudentId == enrollment.StudentId && item.PlanId == enrollment.PlanId &&
+                item.StartDate == enrollment.StartDate && item.EndDate == enrollment.EndDate, token))
+            throw new InvalidOperationException($"Linha {row.RowNumber}: mais de uma matrícula corresponde ao vínculo.");
         if (type == MigrationEntityType.Charges &&
             (row.EnrollmentExternalId is not null && (!references.TryGetValue((MigrationEntityType.Enrollments, row.EnrollmentExternalId), out var enrollmentId) || enrollment.Id != enrollmentId) ||
              row.ChargeExternalId is not null && (!references.TryGetValue((MigrationEntityType.Charges, row.ChargeExternalId), out var chargeId) || enrollment.ChargeId != chargeId)))
@@ -1525,6 +1719,9 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
                     throw new ArgumentException("O alias conhecido possui evidências de outro aluno. Confirme explicitamente o vínculo original ou ignore a linha; a migração não escolherá outro destino.");
                 if (entityType == MigrationEntityType.Plans && row.ExistingTargetId is null && row.Candidates.Any(candidate => candidate.TargetId is not null))
                     throw new ArgumentException("Já existe um plano com nome equivalente nesta academia. Vincule explicitamente o plano existente ou ignore a linha.");
+                if (entityType == MigrationEntityType.Enrollments && row.ExistingTargetId is null &&
+                    row.Candidates.Any(candidate => candidate.TargetId is not null))
+                    throw new ArgumentException("Já existe uma matrícula para este ciclo. Vincule explicitamente ou ignore a linha.");
                 if (entityType == MigrationEntityType.Plans && row.Candidates.Any(candidate => candidate.SourceRowNumber is { } otherRow &&
                         map.TryGetValue(otherRow, out var otherDecision) && otherDecision.Action != "Ignore"))
                     throw new ArgumentException("Há outro plano com nome equivalente neste arquivo. Ignore os registros excedentes ou corrija o nome antes de confirmar.");
@@ -1588,7 +1785,14 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
         Empty(row.ExternalId), Empty(row.Name), Empty(row.Email)?.ToLowerInvariant(), Empty(row.Phone), Empty(row.BirthDate),
         Empty(row.Price), Empty(row.DurationMonths), Empty(row.BillingCycle), Empty(row.StudentExternalId),
         Empty(row.PlanExternalId), Empty(row.StartDate), Empty(row.EndDate), Empty(row.ChargeState)?.ToLowerInvariant(), Empty(row.ChargeDueDate),
-        Empty(row.EnrollmentExternalId), Empty(row.ChargeExternalId));
+        Empty(row.EnrollmentExternalId), Empty(row.ChargeExternalId),
+        HistoricalEvidenceSha256: Empty(row.HistoricalEvidenceSha256)?.ToLowerInvariant());
+    private static EnrollmentStatus GetImportedEnrollmentStatus(DateOnly end, DateOnly today, bool paid)
+    {
+        // Active records payment state. Eligibility still requires StartDate <= today < EndDate.
+        return end <= today ? EnrollmentStatus.Expired : paid
+            ? EnrollmentStatus.Active : EnrollmentStatus.PendingPayment;
+    }
     private static string Fingerprint(MigrationEntityType type, List<NormalizedMigrationRow> rows) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(type + "\n" + string.Join("\n", rows.OrderBy(row => row.RowNumber).Select(Serialize)))));
     private static bool TryBillingCycle(string? value, out PlanBillingCycle cycle)
@@ -1645,8 +1849,10 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
     }
     private static DateOnly ParseDate(string value) => DateOnly.ParseExact(value, DateFormats, CultureInfo.InvariantCulture, DateTimeStyles.None);
     private static string Digits(string? value) => new((value ?? "").Where(char.IsDigit).ToArray());
-    private static IReadOnlyDictionary<string, string?> DisplayValues(NormalizedMigrationRow row) => new Dictionary<string, string?>
+    private static IReadOnlyDictionary<string, string?> DisplayValues(NormalizedMigrationRow row)
     {
+        var values = new Dictionary<string, string?>
+        {
         ["externalId"] = row.ExternalId, ["name"] = row.Name, ["email"] = row.Email,
         ["phone"] = row.Phone, ["birthDate"] = row.BirthDate, ["price"] = row.Price,
         ["durationMonths"] = row.DurationMonths, ["billingCycle"] = row.BillingCycle,
@@ -1656,8 +1862,12 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
         ["chargeState"] = row.ChargeState, ["chargeDueDate"] = row.ChargeDueDate,
         ["enrollmentChargeState"] = row.EnrollmentChargeState,
         ["resolvedStudentKey"] = row.ResolvedStudentKey,
-        ["resolvedFinancialTargetKey"] = row.ResolvedFinancialTargetKey
-    };
+        ["resolvedFinancialTargetKey"] = row.ResolvedFinancialTargetKey,
+        ["historicalEvidenceSha256"] = row.HistoricalEvidenceSha256
+        };
+        if (row.StartDateSource is not null) values["startDateSource"] = row.StartDateSource;
+        return values;
+    }
     private static string? Empty(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
     private DateTime Now() => clock.GetUtcNow().UtcDateTime;
     private static string Serialize<T>(T value) => JsonSerializer.Serialize(value, JsonOptions);
@@ -1688,10 +1898,19 @@ public sealed class MigrationService(AppDbContext db, IGymTimeZoneProvider timeZ
         string? PlanExternalId, string? StartDate, string? EndDate, string? ChargeState, string? ChargeDueDate,
         string? EnrollmentExternalId = null, string? ChargeExternalId = null,
         string? EnrollmentChargeState = null, bool HasFinancialStateConflict = false,
-        string? ResolvedStudentKey = null, string? ResolvedFinancialTargetKey = null);
+        string? ResolvedStudentKey = null, string? ResolvedFinancialTargetKey = null,
+        string? HistoricalEvidenceSha256 = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StartDateSource = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? StartDateReconstructionRequested = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? GeneratedExternalId = null)
+    {
+        [JsonIgnore]
+        public Guid? ResolvedPlanId { get; init; }
+    }
     private sealed record StudentCandidate(Guid Id, string Name, string? Email, string? Phone, bool IsArchived,
         bool IsActive, bool AppAccessEnabled, Guid? UserId, bool? UserActive);
     private sealed record PlanCandidate(Guid Id, string Name, decimal Price, int DurationMonths, bool IsActive);
-    private sealed record PlanTerms(string Name, string Price, string DurationMonths, string BillingCycle);
+    private readonly record struct EnrollmentIdentity(Guid StudentId, Guid PlanId, DateOnly Start, DateOnly End);
+    private sealed record PlanTerms(string Name, string Price, string DurationMonths, string BillingCycle, Guid? PlanId = null);
     private enum ImportedChargeState { Pending, Paid, Unknown }
 }

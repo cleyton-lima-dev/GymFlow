@@ -44,9 +44,19 @@ internal sealed class DashboardTestDatabase(AppDbContext context, SqliteConnecti
         var db = new AppDbContext(options.Options);
         if (postgres)
         {
+            // The isolated harness has already created the empty database. Apply the
+            // model schema on its verified connection without asking EF to reopen it.
+            var schema = db.Database.GenerateCreateScript();
+            var connection = (NpgsqlConnection)db.Database.GetDbConnection();
             await DisposablePostgresCluster.RunWithVerifiedConnectionAsync(
-                (NpgsqlConnection)db.Database.GetDbConnection(),
-                () => db.Database.EnsureCreatedAsync()); // Brand-new harness-owned test DB only; no migrations.
+                connection,
+                async () =>
+                {
+                    await db.Database.ExecuteSqlRawAsync(schema);
+                    // The model creates extensions such as citext after the first
+                    // connection, so reload Npgsql's catalog before inserting data.
+                    await connection.ReloadTypesAsync();
+                });
         }
         else
         {

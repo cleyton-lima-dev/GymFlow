@@ -19,7 +19,7 @@ pnpm check
 pnpm build
 ```
 
-O build estático é gerado em `dist/`. O projeto Pages comercial é `avelri-gestao-downloads`. O portal publicado oferece o instalador Windows Production `1.0.0+1` aprovado, com origem oficial, tamanho e SHA-256 visíveis.
+O build estático é gerado em `dist/`. O projeto Pages comercial é `avelri-gestao-downloads`. A versão oficial publicada é `1.0.3+4`; `src/data/release.ts` é a fonte dos metadados exibidos no portal, incluindo URL, tamanho e SHA-256 do instalador.
 
 A captura do produto permanece identificada como placeholder.
 
@@ -41,7 +41,9 @@ Caminhos não canônicos recebidos pela Function retornam 404. Se o cliente ou a
 
 ```powershell
 pnpm build
-wrangler pages deploy dist --project-name=avelri-gestao-downloads --branch=<branch-Production-confirmada>
+pnpm.cmd dlx wrangler@4.163.0 pages deploy dist --project-name=avelri-gestao-downloads --branch=main
 ```
 
-Confirme no painel a branch Production antes do comando: sem `--branch`, Wrangler pode inferir a branch Git atual e criar um Preview. Não adicione um arquivo Wrangler com bindings locais para substituir a configuração `RELEASES` já salva no projeto. Para releases futuros, aprove versão, instalador e identidade Ed25519 antes do upload; publique instalador, assinatura e manifesto nessa ordem, com o manifesto por último. Nunca sobrescreva uma chave de instalador versionado.
+Antes de uma publicação futura autorizada, confirme no projeto Pages que `main` continua sendo a branch Production. Sem `--branch`, Wrangler pode inferir a branch Git atual e criar um Preview. Preserve a Function, `public/_routes.json` e o binding privado `RELEASES` existente; não substitua esse binding por uma configuração Wrangler local.
+
+Aprove previamente a versão, o instalador e a identidade Ed25519 comercial. Publique o instalador versionado, depois `release.sig` e por último `release.json`. Nunca sobrescreva a chave de um instalador versionado; bytes diferentes exigem outro nome versionado.

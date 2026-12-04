@@ -31,7 +31,7 @@ internal static class DisposablePostgresCluster
     private const int ToolStreamDrainTimeoutMilliseconds = 5_000;
     private const int MaximumToolDiagnosticCharacters = 4_000;
 
-    private static readonly HashSet<int> ReservedPorts = [5432, 49357, 55439, 55442, 55444];
+    private static readonly HashSet<int> ReservedPorts = [5432, 49357, 55433, 55434, 55439, 55442, 55444];
     private static readonly object Sync = new();
     private static readonly object ConnectionProofSync = new();
     private static readonly ConditionalWeakTable<NpgsqlConnection, OwnedConnectionProof> ConnectionProofs = new();
@@ -132,6 +132,19 @@ internal static class DisposablePostgresCluster
         }
     }
 
+    public static void PrepareOwnedConnectionForOpen(NpgsqlConnection connection)
+    {
+        var owned = RequireOwnedCluster();
+        EnsureOwnedCluster(owned);
+        var requested = new NpgsqlConnectionStringBuilder(connection.ConnectionString);
+        var expectedDatabase = requested.Database ??
+            throw new InvalidOperationException("The owned PostgreSQL connection has no database identity.");
+        var expectedUser = requested.Username ??
+            throw new InvalidOperationException("The owned PostgreSQL connection has no user identity.");
+        ValidateConnectionForOwnedCluster(
+            connection, owned, expectedDatabase, expectedUser, owned.Port, allowPendingProof: true);
+    }
+
     public static async Task OpenVerifiedConnectionAsync(NpgsqlConnection connection)
     {
         var owned = RequireOwnedCluster();
@@ -141,7 +154,8 @@ internal static class DisposablePostgresCluster
             throw new InvalidOperationException("The owned PostgreSQL connection has no database identity.");
         var expectedUser = requested.Username ??
             throw new InvalidOperationException("The owned PostgreSQL connection has no user identity.");
-        ValidateConnectionForOwnedCluster(connection, owned, expectedDatabase, expectedUser, owned.Port);
+        ValidateConnectionForOwnedCluster(
+            connection, owned, expectedDatabase, expectedUser, owned.Port, allowPendingProof: true);
         try
         {
             if (connection.State != System.Data.ConnectionState.Open)

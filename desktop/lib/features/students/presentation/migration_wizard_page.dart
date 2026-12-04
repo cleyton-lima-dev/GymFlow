@@ -321,9 +321,27 @@ class _MigrationWizardPageState extends State<MigrationWizardPage> {
     'endDate': 'Data final',
     'chargeState': 'Situação da cobrança',
     'chargeDueDate': 'Vencimento da cobrança',
+    'historicalEvidenceSha256': 'SHA-256 do recebimento original',
   };
 
   String _fieldLabel(String field) => _fieldLabels[field] ?? field;
+
+  String? _classificationLabel(Object? classification) => switch (classification) {
+    'unchanged' => 'Inalterado',
+    'newStudent' => 'Novo aluno',
+    'newPlan' => 'Novo plano',
+    'newCycle' => 'Novo ciclo contratual',
+    'historicalFinancialUpdate' => 'Atualização financeira histórica elegível',
+    'review' => 'Revisão necessária',
+    _ => null,
+  };
+
+  String _defaultMigrationAction(Map row) =>
+      row['isValid'] == true &&
+          ((row['candidates'] as List).isEmpty ||
+              (row['values'] as Map?)?['classification'] == 'unchanged')
+      ? 'ImportNew'
+      : 'Ignore';
 
   Future<void> _selectExistingStudent(int rowNumber, String? name) async {
     final selected = await showDialog<Map<String, dynamic>>(
@@ -369,9 +387,7 @@ class _MigrationWizardPageState extends State<MigrationWizardPage> {
       }
       _actions[number] =
           saved?['action'] as String? ??
-          (row['isValid'] == true && (row['candidates'] as List).isEmpty
-              ? 'ImportNew'
-              : 'Ignore');
+          _defaultMigrationAction(row);
       _targets[number] = saved?['targetId'] as String?;
       _financialStateResolutions[number] =
           saved?['financialStateResolution'] as String?;
@@ -421,9 +437,7 @@ class _MigrationWizardPageState extends State<MigrationWizardPage> {
       }
       _actions[rowNumber] =
           saved?['action'] as String? ??
-          (x['isValid'] == true && (x['candidates'] as List).isEmpty
-              ? 'ImportNew'
-              : 'Ignore');
+          _defaultMigrationAction(x);
       _targets[rowNumber] = saved?['targetId'] as String?;
       _financialStateResolutions[rowNumber] =
           saved?['financialStateResolution'] as String?;
@@ -615,7 +629,7 @@ class _MigrationWizardPageState extends State<MigrationWizardPage> {
                   ],
                 ),
                 const Text(
-                  'Prepare alunos, planos, matrículas e situação financeira atual em arquivos separados. Os dados só entram em operação após liberação do Admin. Situações financeiras importadas não geram receita no Avelri.',
+                  'Prepare alunos, planos, matrículas e situação financeira atual em arquivos separados. Para recebimentos pagos no Actuar, informe no lote financeiro o SHA-256 da evidência original verificada para o título e período. Os dados só entram em operação após liberação do Admin. Situações financeiras importadas não geram receita no Avelri.',
                 ),
                 if (_error != null)
                   Padding(
@@ -974,9 +988,12 @@ class _MigrationWizardPageState extends State<MigrationWizardPage> {
                                   );
                                   final requiresFinancialResolution =
                                       r['requiresFinancialResolution'] == true;
+                                  final classification = _classificationLabel(
+                                    values['classification'],
+                                  );
                                   return ExpansionTile(
                                     title: Text(
-                                      'Linha $n${r['isValid'] == true ? ' · válida' : ' · erro'}${cs.isEmpty ? '' : ' · revisar possível duplicidade'}',
+                                      'Linha $n · ${classification ?? (r['isValid'] == true ? 'válida' : 'erro')}',
                                     ),
                                     subtitle: Text(info),
                                     children: [
@@ -989,6 +1006,11 @@ class _MigrationWizardPageState extends State<MigrationWizardPage> {
                                           spacing: 16,
                                           runSpacing: 8,
                                           children: [
+                                            if (values['startDateSource'] ==
+                                                'endDateMinusDurationMonths')
+                                              const Text(
+                                                'Início calculado pelo término e pela duração do plano.',
+                                              ),
                                             for (final entry
                                                 in values.entries.where(
                                                   (entry) =>
@@ -997,6 +1019,8 @@ class _MigrationWizardPageState extends State<MigrationWizardPage> {
                                                         'studentIdentityContext',
                                                         'resolvedStudentKey',
                                                         'resolvedFinancialTargetKey',
+                                                        'startDateSource',
+                                                        'classification',
                                                       }.contains(entry.key),
                                                 ))
                                               Text(

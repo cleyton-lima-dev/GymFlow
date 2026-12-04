@@ -10,9 +10,11 @@ public sealed class ConfigurationGymErpPolicy : IGymErpPolicy
     // Extend this registry alongside validation for each newly supported feature.
     private static readonly HashSet<string> RecognizedFeatures = new(StringComparer.OrdinalIgnoreCase)
     {
-        "ErpEnabled"
+        "ErpEnabled",
+        "TemporaryStudentAppAccessWithoutValidEnrollment"
     };
     private readonly HashSet<Guid> _enabledGyms = [];
+    private readonly HashSet<Guid> _studentAppAccessWithoutEnrollmentGyms = [];
 
     public ConfigurationGymErpPolicy(IConfiguration configuration)
     {
@@ -33,22 +35,32 @@ public sealed class ConfigurationGymErpPolicy : IGymErpPolicy
             if (settings.Any(section => !RecognizedFeatures.Contains(section.Key)))
                 throw new InvalidOperationException($"GymFeatures:{gymId:D} contains an unrecognized feature setting.");
 
-            var enabled = settings.FirstOrDefault(section =>
-                string.Equals(section.Key, "ErpEnabled", StringComparison.OrdinalIgnoreCase));
-            if (enabled is null)
-                continue;
-
-            if (enabled.GetChildren().Any() ||
-                !bool.TryParse(enabled.Value, out var isEnabled))
-            {
-                throw new InvalidOperationException(
-                    $"GymFeatures:{gymId:D}:ErpEnabled must be true or false.");
-            }
-
-            if (isEnabled)
-                _enabledGyms.Add(gymId);
+            ReadFeature(settings, "ErpEnabled", gymId, _enabledGyms);
+            ReadFeature(settings, "TemporaryStudentAppAccessWithoutValidEnrollment", gymId,
+                _studentAppAccessWithoutEnrollmentGyms);
         }
     }
 
     public bool IsEnabled(Guid gymId) => _enabledGyms.Contains(gymId);
+
+    public bool AllowsStudentAppAccessWithoutValidEnrollment(Guid gymId) =>
+        _studentAppAccessWithoutEnrollmentGyms.Contains(gymId);
+
+    private static void ReadFeature(
+        IConfigurationSection[] settings,
+        string feature,
+        Guid gymId,
+        HashSet<Guid> enabledGyms)
+    {
+        var setting = settings.FirstOrDefault(section =>
+            string.Equals(section.Key, feature, StringComparison.OrdinalIgnoreCase));
+        if (setting is null)
+            return;
+
+        if (setting.GetChildren().Any() || !bool.TryParse(setting.Value, out var isEnabled))
+            throw new InvalidOperationException($"GymFeatures:{gymId:D}:{feature} must be true or false.");
+
+        if (isEnabled)
+            enabledGyms.Add(gymId);
+    }
 }
