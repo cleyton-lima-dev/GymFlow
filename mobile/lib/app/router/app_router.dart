@@ -2,6 +2,7 @@ import 'package:go_router/go_router.dart';
 import 'package:gymflow/features/home/presentation/student_home_page.dart';
 import 'package:gymflow/features/auth/presentation/login_page.dart';
 import 'package:gymflow/features/auth/presentation/activate_invite_page.dart';
+import 'package:gymflow/features/auth/presentation/recover_access_page.dart';
 import 'package:gymflow/features/auth/data/auth_service.dart';
 import 'package:gymflow/core/network/api_client.dart';
 import 'package:gymflow/app/router/session_loading_page.dart';
@@ -76,7 +77,7 @@ class AppRouter {
       final status = _sessionController.status;
       final location = state.matchedLocation;
 
-      if (location == '/ativar') return null;
+      if (location == '/ativar' || location == '/recuperar-acesso') return null;
 
       if (status == SessionStatus.unknown) {
         return location == '/bootstrap' ? null : '/bootstrap';
@@ -113,6 +114,13 @@ class AppRouter {
       GoRoute(
         path: '/ativar',
         builder: (context, state) => ActivateInvitePage(
+          authService: AuthService(context.read<ApiClient>()),
+          token: state.uri.queryParameters['token'] ?? '',
+        ),
+      ),
+      GoRoute(
+        path: '/recuperar-acesso',
+        builder: (context, state) => RecoverAccessPage(
           authService: AuthService(context.read<ApiClient>()),
           token: state.uri.queryParameters['token'] ?? '',
         ),
