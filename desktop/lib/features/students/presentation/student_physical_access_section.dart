@@ -1,4 +1,5 @@
 import 'package:avelri_gestao/features/students/models/physical_access_credential.dart';
+import 'package:avelri_gestao/features/access_control/models/access_provider.dart';
 import 'package:avelri_gestao/features/students/models/physical_access_override.dart';
 import 'package:flutter/material.dart';
 import 'package:avelri_gestao/app/theme/semantic_colors.dart';
@@ -285,13 +286,7 @@ class _CredentialCard extends StatelessWidget {
   final VoidCallback onToggle;
 
   static String _providerLabel(String providerKey) {
-    return switch (providerKey.toLowerCase()) {
-      'toletus' => 'Toletus',
-      'toletus-litenet2' => 'Toletus LiteNet2',
-      'controlid' => 'Control iD',
-      'henry' => 'Henry',
-      _ => providerKey,
-    };
+    return AccessProvider.labelFor(providerKey);
   }
 
   @override
