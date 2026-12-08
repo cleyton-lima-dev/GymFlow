@@ -3,6 +3,7 @@ import 'package:avelri_gestao/app/theme/semantic_colors.dart';
 import 'package:avelri_gestao/core/network/api_client.dart';
 import 'package:avelri_gestao/features/access_control/data/access_agents_service.dart';
 import 'package:avelri_gestao/features/access_control/models/access_agent_summary.dart';
+import 'package:avelri_gestao/features/access_control/models/access_provider.dart';
 import 'package:avelri_gestao/features/access_control/presentation/access_control_view_model.dart';
 import 'package:avelri_gestao/features/access_control/presentation/configure_access_device_button.dart';
 import 'package:avelri_gestao/features/access_control/presentation/credential_read_test_button.dart';
@@ -632,10 +633,7 @@ String _credentialReadLabel(AccessDeviceStatus device) {
 }
 
 String _providerLabel(String providerKey) {
-  return switch (providerKey) {
-    'toletus-litenet2' => 'Toletus LiteNet2',
-    _ => providerKey,
-  };
+  return AccessProvider.labelFor(providerKey);
 }
 
 String _failureLabel(String? code) {

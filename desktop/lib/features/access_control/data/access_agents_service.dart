@@ -1,6 +1,7 @@
 import 'package:avelri_gestao/core/network/api_client.dart';
 import 'package:avelri_gestao/features/access_control/models/access_agent_pairing_code.dart';
 import 'package:avelri_gestao/features/access_control/models/access_agent_summary.dart';
+import 'package:avelri_gestao/features/access_control/models/access_provider.dart';
 
 class AccessAgentsService {
   const AccessAgentsService(this._apiClient);
@@ -35,7 +36,7 @@ class AccessAgentsService {
         'devices': [
           {
             'deviceKey': 'primary',
-            'providerKey': 'toletus-litenet2',
+            'providerKey': AccessProvider.toletusLiteNet2.key,
             'enabled': enabled,
             'host': host,
             'port': port,
@@ -66,6 +67,7 @@ class AccessAgentsService {
 
     return AccessAgentSummary.fromJson(Map<String, dynamic>.from(response));
   }
+
   Future<AccessAgentPairingCode> createPairingCode() async {
     final response = await _apiClient.post(
       'api/access-agents/pairing-code',

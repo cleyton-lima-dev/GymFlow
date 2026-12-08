@@ -11,6 +11,8 @@ import 'package:avelri_gestao/app/theme/semantic_colors.dart';
 import 'package:avelri_gestao/app/theme/app_button_styles.dart';
 import 'package:avelri_gestao/core/network/api_client.dart';
 import 'package:avelri_gestao/features/students/data/students_service.dart';
+import 'package:avelri_gestao/features/access_control/models/access_provider.dart';
+import 'package:avelri_gestao/features/access_control/presentation/access_provider_selector.dart';
 import 'package:avelri_gestao/features/students/presentation/student_details_view_model.dart';
 import 'package:avelri_gestao/features/students/presentation/student_financial_history_section.dart';
 import 'package:avelri_gestao/features/students/presentation/student_physical_access_section.dart';
@@ -790,11 +792,10 @@ class _StudentDetailsView extends StatelessWidget {
     BuildContext context,
     StudentDetailsViewModel viewModel,
   ) async {
-    final providerController = TextEditingController(text: 'toletus');
-
     final identifierController = TextEditingController();
 
     var credentialType = 3;
+    var providerKey = AccessProvider.toletusLiteNet2.key;
 
     final result = await showDialog<bool>(
       context: context,
@@ -834,12 +835,11 @@ class _StudentDetailsView extends StatelessWidget {
                       },
                     ),
                     const SizedBox(height: 16),
-                    TextField(
-                      controller: providerController,
-                      decoration: const InputDecoration(
-                        labelText: 'Provedor',
-                        hintText: 'Ex.: toletus',
-                      ),
+                    AccessProviderSelector(
+                      value: providerKey,
+                      onChanged: (selected) => setState(() {
+                        providerKey = selected;
+                      }),
                     ),
                     const SizedBox(height: 16),
                     TextField(
@@ -861,8 +861,7 @@ class _StudentDetailsView extends StatelessWidget {
                 ),
                 FilledButton(
                   onPressed: () {
-                    if (providerController.text.trim().isEmpty ||
-                        identifierController.text.trim().isEmpty) {
+                    if (identifierController.text.trim().isEmpty) {
                       return;
                     }
 
@@ -878,18 +877,16 @@ class _StudentDetailsView extends StatelessWidget {
     );
 
     if (result != true || !context.mounted) {
-      providerController.dispose();
       identifierController.dispose();
       return;
     }
 
     final success = await viewModel.createPhysicalAccessCredential(
       type: credentialType,
-      providerKey: providerController.text,
+      providerKey: providerKey,
       externalIdentifier: identifierController.text,
     );
 
-    providerController.dispose();
     identifierController.dispose();
 
     if (!context.mounted || !success) {

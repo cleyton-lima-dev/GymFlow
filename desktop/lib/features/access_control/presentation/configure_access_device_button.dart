@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:avelri_gestao/core/network/api_exception.dart';
 import 'package:avelri_gestao/features/access_control/data/access_agents_service.dart';
 import 'package:avelri_gestao/features/access_control/models/access_agent_summary.dart';
+import 'package:avelri_gestao/features/access_control/models/access_provider.dart';
 import 'package:flutter/material.dart';
 
 class ConfigureAccessDeviceButton extends StatelessWidget {
@@ -30,7 +31,7 @@ class ConfigureAccessDeviceButton extends StatelessWidget {
     AccessDeviceConfiguration? existing;
 
     for (final device in agent.desiredDevices) {
-      if (device.providerKey == 'toletus-litenet2') {
+      if (device.providerKey == AccessProvider.toletusLiteNet2.key) {
         existing = device;
         break;
       }
