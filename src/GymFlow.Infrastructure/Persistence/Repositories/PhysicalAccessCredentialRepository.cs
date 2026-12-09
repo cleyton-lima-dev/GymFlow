@@ -1,8 +1,10 @@
 using GymFlow.Application.Interfaces.Repositories;
+using GymFlow.Application.Exceptions;
 using GymFlow.Domain.Entities;
 using GymFlow.Domain.Enums;
 using GymFlow.Infrastructure.Data;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace GymFlow.Infrastructure.Persistence.Repositories;
 
@@ -16,6 +18,44 @@ public class PhysicalAccessCredentialRepository
     {
         _context = context;
     }
+
+    public async Task<Student?> LockStudentNowaitAsync(Guid studentId, Guid gymId)
+    {
+        if (_context.Database.CurrentTransaction is null)
+            throw new InvalidOperationException("A alteração de credencial exige transação ativa.");
+
+        if (_context.Database.ProviderName == "Microsoft.EntityFrameworkCore.Sqlite")
+            return await _context.Students.SingleOrDefaultAsync(
+                student => student.Id == studentId && student.GymId == gymId);
+
+        if (_context.Database.ProviderName != "Npgsql.EntityFrameworkCore.PostgreSQL")
+            throw new NotSupportedException("Provider de credenciais físicas não suportado.");
+
+        // SQLite above supports functional fixtures only; concurrency is
+        // guaranteed by this PostgreSQL row lock, held until commit.
+        try
+        {
+            var rows = await _context.Students.FromSqlInterpolated(
+                    $"SELECT * FROM \"Students\" WHERE \"Id\" = {studentId} AND \"GymId\" = {gymId} FOR UPDATE NOWAIT")
+                .AsTracking().ToListAsync();
+            return rows.SingleOrDefault();
+        }
+        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.LockNotAvailable)
+        {
+            throw new PhysicalAccessCredentialContentionException(ex);
+        }
+        catch (InvalidOperationException ex) when (ex.InnerException is PostgresException
+            { SqlState: PostgresErrorCodes.LockNotAvailable })
+        {
+            throw new PhysicalAccessCredentialContentionException(ex);
+        }
+    }
+
+    public Task<Guid?> GetStudentIdForCredentialAsync(Guid credentialId, Guid gymId) =>
+        _context.PhysicalAccessCredentials.AsNoTracking()
+            .Where(credential => credential.Id == credentialId && credential.GymId == gymId)
+            .Select(credential => (Guid?)credential.StudentId)
+            .SingleOrDefaultAsync();
 
     public async Task<PhysicalAccessCredential?>
         GetByExternalIdentifierAsync(

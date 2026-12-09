@@ -5,6 +5,10 @@ namespace GymFlow.Application.Interfaces.Repositories;
 
 public interface IPhysicalAccessCredentialRepository
 {
+    Task<Student?> LockStudentNowaitAsync(Guid studentId, Guid gymId);
+
+    Task<Guid?> GetStudentIdForCredentialAsync(Guid credentialId, Guid gymId);
+
     Task<PhysicalAccessCredential?> GetByExternalIdentifierAsync(
         Guid gymId,
         string providerKey,

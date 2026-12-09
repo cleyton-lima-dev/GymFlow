@@ -619,6 +619,7 @@ public partial class TenantEnrollmentAccessTests
         public Func<AppDbContext, Task>? BeforeNextTransaction { get; set; }
         public Func<AppDbContext, Task>? BeforeEveryTransaction { get; set; }
         public Action<AppDbContext>? AfterNextAsyncSave { get; set; }
+        public Action<Exception>? OnAsyncSaveFailure { get; set; }
         private const string SqliteConnectionString = "Data Source=TenantEnrollmentAccessTests;Mode=Memory;Cache=Shared";
         private readonly SqliteConnection _connection = new(SqliteConnectionString);
         private string? _postgresAdmin;
@@ -822,6 +823,13 @@ public partial class TenantEnrollmentAccessTests
 
         private sealed class BeforeSaveInterceptor(TestApi factory) : SaveChangesInterceptor
         {
+            public override Task SaveChangesFailedAsync(DbContextErrorEventData eventData,
+                CancellationToken cancellationToken = default)
+            {
+                factory.OnAsyncSaveFailure?.Invoke(eventData.Exception);
+                return Task.CompletedTask;
+            }
+
             public override ValueTask<int> SavedChangesAsync(SaveChangesCompletedEventData eventData, int result,
                 CancellationToken cancellationToken = default)
             {
