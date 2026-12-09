@@ -53,6 +53,7 @@ public static class DependencyInjection
         services.AddScoped<IGymSettingsRepository, GymSettingsRepository>();
         services.AddScoped<IFinancialAuditRepository, FinancialAuditRepository>();
         services.AddScoped<IPhysicalAccessCredentialRepository, PhysicalAccessCredentialRepository>();
+        services.AddScoped<IPhysicalAccessCredentialAuditRepository, PhysicalAccessCredentialAuditRepository>();
         services.AddScoped<IPhysicalAccessOverrideRepository, PhysicalAccessOverrideRepository>();
         services.AddScoped<IPhysicalAccessEventRepository, PhysicalAccessEventRepository>();
         services.AddScoped<ICheckInRepository, CheckInRepository>();

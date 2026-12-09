@@ -1,5 +1,6 @@
 using GymFlow.Application.DTOs.PhysicalAccess;
 using GymFlow.Application.Interfaces.Repositories;
+using GymFlow.Application.Interfaces.Persistence;
 using GymFlow.Application.Interfaces.Security;
 using GymFlow.Application.Services;
 using GymFlow.Domain.Entities;
@@ -10,6 +11,16 @@ namespace GymFlow.Application.Tests.Services;
 
 public class PhysicalAccessPinTests
 {
+    private static PhysicalAccessCredentialService Service(
+        IPhysicalAccessCredentialRepository credentials, IStudentRepository students,
+        IPhysicalAccessPinProtector protector)
+    {
+        var transaction = Substitute.For<IApplicationTransaction>();
+        transaction.ExecuteAsync(Arg.Any<Func<Task>>())
+            .Returns(call => call.Arg<Func<Task>>()());
+        return new PhysicalAccessCredentialService(credentials, students, protector,
+            Substitute.For<IPhysicalAccessCredentialAuditRepository>(), transaction);
+    }
     [Fact]
     public async Task ManualPinCreationIsRejectedAndNormalListingDoesNotRevealLegacyPin()
     {
@@ -26,15 +37,14 @@ public class PhysicalAccessPinTests
                 Type = PhysicalAccessCredentialType.PinExternalId,
                 ProviderKey = "toletus-litenet2", ExternalIdentifier = "1234"
             }]);
-        var service = new PhysicalAccessCredentialService(
-            credentials, students, Substitute.For<IPhysicalAccessPinProtector>());
+        var service = Service(credentials, students, Substitute.For<IPhysicalAccessPinProtector>());
 
         var created = await service.CreateAsync(gymId,
             new CreatePhysicalAccessCredentialRequest
             {
                 StudentId = studentId, Type = PhysicalAccessCredentialType.PinExternalId,
                 ProviderKey = "toletus-litenet2", ExternalIdentifier = "1234"
-            });
+            }, Guid.NewGuid());
         var listed = await service.ListByStudentAsync(gymId, studentId);
 
         Assert.Null(created);
@@ -54,6 +64,8 @@ public class PhysicalAccessPinTests
         var stored = new List<PhysicalAccessCredential>();
         students.GetByIdAndGymIdAsync(studentId, gymId)
             .Returns(new Student { Id = studentId, GymId = gymId, IsActive = true });
+        credentials.LockStudentNowaitAsync(studentId, gymId)
+            .Returns(new Student { Id = studentId, GymId = gymId, IsActive = true });
         credentials.GetByStudentAsync(studentId, gymId)
             .Returns(_ => Task.FromResult(stored.ToList()));
         protector.ComputeLookupHash(gymId, Arg.Any<string>())
@@ -65,10 +77,10 @@ public class PhysicalAccessPinTests
                 stored.FirstOrDefault(item => item.ExternalIdentifier == call.ArgAt<string>(3))));
         credentials.AddAsync(Arg.Any<PhysicalAccessCredential>())
             .Returns(call => { stored.Add(call.Arg<PhysicalAccessCredential>()); return Task.CompletedTask; });
-        var service = new PhysicalAccessCredentialService(credentials, students, protector);
+        var service = Service(credentials, students, protector);
 
-        var first = await service.IssuePinAsync(gymId, studentId);
-        var second = await service.IssuePinAsync(gymId, studentId);
+        var first = await service.IssuePinAsync(gymId, studentId, Guid.NewGuid());
+        var second = await service.IssuePinAsync(gymId, studentId, Guid.NewGuid());
 
         Assert.NotNull(first);
         Assert.NotNull(second);
@@ -90,13 +102,14 @@ public class PhysicalAccessPinTests
         var studentId = Guid.NewGuid();
         var students = Substitute.For<IStudentRepository>();
         var credentials = Substitute.For<IPhysicalAccessCredentialRepository>();
-        var service = new PhysicalAccessCredentialService(credentials, students,
-            Substitute.For<IPhysicalAccessPinProtector>());
+        var service = Service(credentials, students, Substitute.For<IPhysicalAccessPinProtector>());
 
-        Assert.Null(await service.IssuePinAsync(gymId, studentId));
+        Assert.Null(await service.IssuePinAsync(gymId, studentId, Guid.NewGuid()));
         students.GetByIdAndGymIdAsync(studentId, gymId).Returns(
             new Student { Id = studentId, GymId = gymId, ArchivedAt = DateTime.UtcNow });
-        Assert.Null(await service.IssuePinAsync(gymId, studentId));
+        credentials.LockStudentNowaitAsync(studentId, gymId).Returns(
+            new Student { Id = studentId, GymId = gymId, ArchivedAt = DateTime.UtcNow });
+        Assert.Null(await service.IssuePinAsync(gymId, studentId, Guid.NewGuid()));
         await credentials.DidNotReceive().AddAsync(Arg.Any<PhysicalAccessCredential>());
     }
 

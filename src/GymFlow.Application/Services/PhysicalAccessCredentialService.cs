@@ -1,5 +1,6 @@
 ﻿using GymFlow.Application.DTOs.PhysicalAccess;
 using GymFlow.Application.Interfaces.Repositories;
+using GymFlow.Application.Interfaces.Persistence;
 using GymFlow.Application.Interfaces.Security;
 using GymFlow.Application.Validation;
 using GymFlow.Domain.Entities;
@@ -18,22 +19,30 @@ public class PhysicalAccessCredentialService
         _studentRepository;
 
     private readonly IPhysicalAccessPinProtector _pinProtector;
+    private readonly IPhysicalAccessCredentialAuditRepository _auditRepository;
+    private readonly IApplicationTransaction _transaction;
 
     public const string PinProviderKey = "toletus-litenet2";
 
     public PhysicalAccessCredentialService(
         IPhysicalAccessCredentialRepository credentialRepository,
         IStudentRepository studentRepository,
-        IPhysicalAccessPinProtector pinProtector)
+        IPhysicalAccessPinProtector pinProtector,
+        IPhysicalAccessCredentialAuditRepository auditRepository,
+        IApplicationTransaction transaction)
     {
         _credentialRepository = credentialRepository;
         _studentRepository = studentRepository;
         _pinProtector = pinProtector;
+        _auditRepository = auditRepository;
+        _transaction = transaction;
     }
 
     public async Task<PhysicalAccessCredentialResponse?> CreateAsync(
         Guid gymId,
-        CreatePhysicalAccessCredentialRequest request)
+        CreatePhysicalAccessCredentialRequest request,
+        Guid actorUserId,
+        string? reason = null)
     {
         if (request.StudentId == Guid.Empty ||
             string.IsNullOrWhiteSpace(request.ProviderKey) ||
@@ -62,62 +71,51 @@ public class PhysicalAccessCredentialService
                 .PhysicalAccessExternalIdentifierMaxLength,
             "O identificador externo");
 
-        var student =
-            await _studentRepository
-                .GetByIdAndGymIdAsync(
-                    request.StudentId,
-                    gymId);
-
-        if (student is null ||
-            student.ArchivedAt is not null)
+        ValidateActorAndReason(actorUserId, reason);
+        PhysicalAccessCredentialResponse? response = null;
+        await _transaction.ExecuteAsync(async () =>
         {
-            return null;
-        }
+            var student = await _credentialRepository.LockStudentNowaitAsync(request.StudentId, gymId);
+            if (student is null || student.ArchivedAt is not null)
+                return;
 
-        var existingCredential =
-            await _credentialRepository
-                .GetByExternalIdentifierAsync(
-                    gymId,
-                    providerKey,
-                    request.Type,
-                    externalIdentifier);
+            var existing = await _credentialRepository.GetByExternalIdentifierAsync(
+                gymId, providerKey, request.Type, externalIdentifier);
+            if (existing is not null)
+                return;
 
-        if (existingCredential is not null)
-        {
-            return null;
-        }
-
-        var credential =
-            new PhysicalAccessCredential
+            var credential = new PhysicalAccessCredential
             {
-                Id = Guid.NewGuid(),
-                GymId = gymId,
-                StudentId = student.Id,
-                Type = request.Type,
-                ProviderKey = providerKey,
-                ExternalIdentifier = externalIdentifier,
-                IsActive = true,
-                CreatedAt = DateTime.UtcNow,
-                Student = student
+                Id = Guid.NewGuid(), GymId = gymId, StudentId = student.Id,
+                Type = request.Type, ProviderKey = providerKey,
+                ExternalIdentifier = externalIdentifier, IsActive = true,
+                CreatedAt = DateTime.UtcNow, Student = student
             };
-
-        await _credentialRepository
-            .AddAsync(credential);
-
-        return ToResponse(credential);
+            await _auditRepository.StageAsync(NewAudit(gymId, actorUserId,
+                student.Id, credential.Id, PhysicalAccessCredentialAuditAction.Create,
+                reason, "{}", State(true)));
+            await _credentialRepository.AddAsync(credential);
+            response = ToResponse(credential);
+        });
+        return response;
     }
 
     public async Task<IssuedPhysicalAccessPinResponse?> IssuePinAsync(
         Guid gymId,
-        Guid studentId)
+        Guid studentId,
+        Guid actorUserId,
+        string? reason = null)
     {
         if (gymId == Guid.Empty || studentId == Guid.Empty)
             return null;
 
-        var student = await _studentRepository.GetByIdAndGymIdAsync(
-            studentId, gymId);
+        ValidateActorAndReason(actorUserId, reason);
+        IssuedPhysicalAccessPinResponse? result = null;
+        await _transaction.ExecuteAsync(async () =>
+        {
+        var student = await _credentialRepository.LockStudentNowaitAsync(studentId, gymId);
         if (student is null || !student.IsActive || student.ArchivedAt is not null)
-            return null;
+            return;
 
         var pins = (await _credentialRepository.GetByStudentAsync(studentId, gymId))
             .Where(credential => credential.Type == PhysicalAccessCredentialType.PinExternalId)
@@ -125,7 +123,7 @@ public class PhysicalAccessCredentialService
 
         // Multiple historical PIN rows have ambiguous revocation semantics.
         if (pins.Count > 1)
-            return null;
+            return;
 
         var existing = pins.SingleOrDefault();
 
@@ -150,6 +148,8 @@ public class PhysicalAccessCredentialService
             if (collision is not null)
                 continue;
 
+            var wasExisting = existing is not null;
+            var previousState = wasExisting ? State(existing!.IsActive) : "{}";
             if (existing is null)
             {
                 existing = new PhysicalAccessCredential
@@ -164,7 +164,6 @@ public class PhysicalAccessCredentialService
                     CreatedAt = DateTime.UtcNow,
                     Student = student
                 };
-                await _credentialRepository.AddAsync(existing);
             }
             else
             {
@@ -175,13 +174,22 @@ public class PhysicalAccessCredentialService
                 existing.ExternalIdentifier = lookupHash;
                 existing.IsActive = true;
                 existing.UpdatedAt = DateTime.UtcNow;
-                await _credentialRepository.UpdateAsync(existing);
             }
-
-            return new IssuedPhysicalAccessPinResponse(ToResponse(existing), pin);
+            await _auditRepository.StageAsync(NewAudit(gymId, actorUserId,
+                studentId, existing.Id,
+                wasExisting ? PhysicalAccessCredentialAuditAction.ReplacePin
+                    : PhysicalAccessCredentialAuditAction.IssuePin,
+                reason, previousState, State(true)));
+            if (wasExisting)
+                await _credentialRepository.UpdateAsync(existing);
+            else
+                await _credentialRepository.AddAsync(existing);
+            result = new IssuedPhysicalAccessPinResponse(ToResponse(existing), pin);
+            return;
         }
-
-        return null;
+        });
+        // A PIN is revealed only after ExecuteAsync has committed successfully.
+        return result;
     }
 
     public async Task<List<PhysicalAccessCredentialResponse>>
@@ -214,27 +222,67 @@ public class PhysicalAccessCredentialService
     public async Task<bool> UpdateStatusAsync(
         Guid gymId,
         Guid credentialId,
-        bool isActive)
+        bool isActive,
+        Guid actorUserId,
+        string? reason = null)
     {
-        var credential =
-            await _credentialRepository
-                .GetByIdAsync(
-                    credentialId,
-                    gymId);
-
-        if (credential is null)
+        ValidateActorAndReason(actorUserId, reason);
+        var found = false;
+        await _transaction.ExecuteAsync(async () =>
         {
-            return false;
-        }
-
-        credential.IsActive = isActive;
-        credential.UpdatedAt = DateTime.UtcNow;
-
-        await _credentialRepository
-            .UpdateAsync(credential);
-
-        return true;
+            // This preliminary read locates the student; all state decisions
+            // happen after the student row has been locked and revalidated.
+            var studentId = await _credentialRepository.GetStudentIdForCredentialAsync(
+                credentialId, gymId);
+            if (studentId is null)
+                return;
+            var student = await _credentialRepository.LockStudentNowaitAsync(studentId.Value, gymId);
+            if (student is null)
+                return;
+            var credential = await _credentialRepository.GetByIdAsync(credentialId, gymId);
+            if (credential is null || credential.StudentId != student.Id)
+                return;
+            found = true;
+            if (credential.IsActive == isActive)
+                return;
+            var previousState = State(credential.IsActive);
+            credential.IsActive = isActive;
+            credential.UpdatedAt = DateTime.UtcNow;
+            await _auditRepository.StageAsync(NewAudit(gymId, actorUserId,
+                student.Id, credential.Id,
+                isActive ? PhysicalAccessCredentialAuditAction.Activate
+                    : PhysicalAccessCredentialAuditAction.Deactivate,
+                reason, previousState, State(isActive)));
+            await _credentialRepository.UpdateAsync(credential);
+        });
+        return found;
     }
+
+    private static string State(bool isActive) => isActive ? "{\"isActive\":true}" : "{\"isActive\":false}";
+
+    private static void ValidateActorAndReason(Guid actorUserId, string? reason)
+    {
+        if (actorUserId == Guid.Empty)
+            throw new ArgumentException("Administrador inválido.");
+        // Only fixed operational codes may be persisted; arbitrary identifiers,
+        // PINs, hashes and free text are not accepted as an audit reason.
+        if (reason is not null && reason is not (
+            "InitialEnrollment" or "AdministrativeCorrection" or
+            "CredentialReplacement" or "LostCredential" or
+            "SecurityRevocation"))
+            throw new ArgumentException("Motivo inválido.");
+    }
+
+    private static PhysicalAccessCredentialAuditLog NewAudit(
+        Guid gymId, Guid actorUserId, Guid studentId, Guid credentialId,
+        PhysicalAccessCredentialAuditAction action, string? reason,
+        string previous, string current) => new()
+    {
+        Id = Guid.NewGuid(), GymId = gymId, ActorUserId = actorUserId,
+        StudentId = studentId, CredentialId = credentialId, Action = action,
+        OccurredAt = DateTime.UtcNow, Reason = reason,
+        PreviousValues = previous, NewValues = current
+    };
 
     private static PhysicalAccessCredentialResponse ToResponse(
         PhysicalAccessCredential credential)

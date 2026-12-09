@@ -1,5 +1,6 @@
 ﻿using GymFlow.Application.DTOs.PhysicalAccess;
 using GymFlow.Application.Interfaces.Repositories;
+using GymFlow.Application.Interfaces.Persistence;
 using GymFlow.Application.Interfaces.Security;
 using GymFlow.Application.Services;
 using GymFlow.Domain.Entities;
@@ -18,6 +19,7 @@ public class PhysicalAccessCredentialServiceTests
 
     private readonly PhysicalAccessCredentialService
         _service;
+    private readonly Guid _actorId = Guid.NewGuid();
 
     public PhysicalAccessCredentialServiceTests()
     {
@@ -31,7 +33,17 @@ public class PhysicalAccessCredentialServiceTests
             new PhysicalAccessCredentialService(
                 _credentialRepository,
                 _studentRepository,
-                Substitute.For<IPhysicalAccessPinProtector>());
+                Substitute.For<IPhysicalAccessPinProtector>(),
+                Substitute.For<IPhysicalAccessCredentialAuditRepository>(),
+                ImmediateTransaction());
+    }
+
+    private static IApplicationTransaction ImmediateTransaction()
+    {
+        var transaction = Substitute.For<IApplicationTransaction>();
+        transaction.ExecuteAsync(Arg.Any<Func<Task>>())
+            .Returns(call => call.Arg<Func<Task>>()());
+        return transaction;
     }
 
     [Fact]
@@ -69,6 +81,7 @@ public class PhysicalAccessCredentialServiceTests
                 studentId,
                 gymId)
             .Returns(student);
+        _credentialRepository.LockStudentNowaitAsync(studentId, gymId).Returns(student);
 
         _credentialRepository
             .GetByExternalIdentifierAsync(
@@ -83,7 +96,8 @@ public class PhysicalAccessCredentialServiceTests
         var result =
             await _service.CreateAsync(
                 gymId,
-                request);
+                request,
+                _actorId);
 
         Assert.NotNull(result);
 
@@ -150,6 +164,7 @@ public class PhysicalAccessCredentialServiceTests
                 studentId,
                 gymId)
             .Returns(student);
+        _credentialRepository.LockStudentNowaitAsync(studentId, gymId).Returns(student);
 
         _credentialRepository
             .GetByExternalIdentifierAsync(
@@ -172,7 +187,8 @@ public class PhysicalAccessCredentialServiceTests
         var result =
             await _service.CreateAsync(
                 gymId,
-                request);
+                request,
+                _actorId);
 
         Assert.Null(result);
 
@@ -205,7 +221,7 @@ public class PhysicalAccessCredentialServiceTests
                             .BiometricExternalId,
                     ProviderKey = "toletus",
                     ExternalIdentifier = "1847"
-                });
+                }, _actorId);
 
         Assert.Null(result);
 
@@ -239,12 +255,17 @@ public class PhysicalAccessCredentialServiceTests
                 credential.Id,
                 gymId)
             .Returns(credential);
+        _credentialRepository.GetStudentIdForCredentialAsync(credential.Id, gymId)
+            .Returns(credential.StudentId);
+        _credentialRepository.LockStudentNowaitAsync(credential.StudentId, gymId)
+            .Returns(new Student { Id = credential.StudentId, GymId = gymId });
 
         var result =
             await _service.UpdateStatusAsync(
                 gymId,
                 credential.Id,
-                false);
+                false,
+                _actorId);
 
         Assert.True(result);
         Assert.False(credential.IsActive);
