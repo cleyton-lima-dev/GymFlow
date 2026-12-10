@@ -8,7 +8,10 @@ function Resolve-AvelriLegalInputPath {
 
 function Get-AvelriApprovedDistributionLegalInputs {
     [CmdletBinding()]
-    param([Parameter(Mandatory = $true)][string]$ApprovalPath)
+    param(
+        [Parameter(Mandatory = $true)][string]$ApprovalPath,
+        [switch]$RequireNoticesInventoryPin
+    )
 
     $approvalFile = Get-Item -LiteralPath $ApprovalPath -ErrorAction Stop
     $approval = [IO.File]::ReadAllText($approvalFile.FullName) | ConvertFrom-Json
@@ -34,6 +37,13 @@ function Get-AvelriApprovedDistributionLegalInputs {
     if ($hash -cne $approval.termsSha256) { throw 'The approved legal document hash does not match.' }
     $noticesDirectory = Resolve-AvelriLegalInputPath -BaseDirectory $approvalFile.Directory.FullName -Path $approval.thirdPartyNoticesDirectory
     $inventoryPath = Join-Path $noticesDirectory 'inventory.json'
+    $inventoryHash = (Get-FileHash -LiteralPath $inventoryPath -Algorithm SHA256).Hash
+    if ($RequireNoticesInventoryPin -and
+        (!$approval.PSObject.Properties['thirdPartyNoticesInventorySha256'] -or
+         $approval.thirdPartyNoticesInventorySha256 -cnotmatch '^[0-9A-F]{64}$' -or
+         $approval.thirdPartyNoticesInventorySha256 -cne $inventoryHash)) {
+        throw 'The human approval must pin the exact third-party inventory SHA-256.'
+    }
     $inventory = [IO.File]::ReadAllText($inventoryPath) | ConvertFrom-Json
     foreach ($name in @('THIRD-PARTY-NOTICES.txt','COMPONENT-LICENSES.txt','FLUTTER-ENGINE-LICENSE.txt')) {
         $expected = [string]$inventory.generated_notice_files.$name
@@ -46,7 +56,7 @@ function Get-AvelriApprovedDistributionLegalInputs {
         TermsPath = $termsPath; Revision = $approval.revision; SHA256 = $hash
         ApprovalSHA256 = (Get-FileHash -LiteralPath $approvalFile.FullName -Algorithm SHA256).Hash
         NoticesDirectory = $noticesDirectory; NoticesSourceCommit = [string]$inventory.source_commit
-        NoticesInventorySHA256 = (Get-FileHash -LiteralPath $inventoryPath -Algorithm SHA256).Hash
+        NoticesInventorySHA256 = $inventoryHash
     }
 }
 
