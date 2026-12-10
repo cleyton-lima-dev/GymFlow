@@ -19,4 +19,8 @@ public class PhysicalAccessCredentialResponse
     public DateTime CreatedAt { get; set; }
 
     public DateTime? UpdatedAt { get; set; }
+
+    public long? Revision { get; set; }
+
+    public bool IsSuperseded { get; set; }
 }

@@ -19,6 +19,7 @@ class StudentPhysicalAccessSection extends StatelessWidget {
     required this.onAllowAccess,
     required this.onBlockAccess,
     required this.onRemoveOverride,
+    this.onReplaceCredential,
     super.key,
   });
 
@@ -38,6 +39,7 @@ class StudentPhysicalAccessSection extends StatelessWidget {
   final VoidCallback onAllowAccess;
   final VoidCallback onBlockAccess;
   final VoidCallback onRemoveOverride;
+  final ValueChanged<PhysicalAccessCredential>? onReplaceCredential;
 
   @override
   Widget build(BuildContext context) {
@@ -171,6 +173,9 @@ class StudentPhysicalAccessSection extends StatelessWidget {
                   isLoading: isLoading,
                   primaryColor: primaryColor,
                   onToggle: () => onToggleCredential(credential),
+                  onReplace: credential.canReplace && onReplaceCredential != null
+                      ? () => onReplaceCredential!(credential)
+                      : null,
                 ),
               ),
             ),
@@ -278,12 +283,14 @@ class _CredentialCard extends StatelessWidget {
     required this.isLoading,
     required this.primaryColor,
     required this.onToggle,
+    this.onReplace,
   });
 
   final PhysicalAccessCredential credential;
   final bool isLoading;
   final Color primaryColor;
   final VoidCallback onToggle;
+  final VoidCallback? onReplace;
 
   static String _providerLabel(String providerKey) {
     return AccessProvider.labelFor(providerKey);
@@ -353,7 +360,9 @@ class _CredentialCard extends StatelessWidget {
           ),
           const SizedBox(width: 16),
           Text(
-            credential.isActive ? 'Ativa' : 'Inativa',
+            credential.isSuperseded
+                ? 'Substituída'
+                : (credential.isActive ? 'Ativa' : 'Inativa'),
             style: TextStyle(
               color: credential.isActive
                   ? AvelriSemanticColors.success
@@ -363,10 +372,17 @@ class _CredentialCard extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 12),
-          Switch(
-            value: credential.isActive,
-            onChanged: isLoading ? null : (_) => onToggle(),
-          ),
+          if (!credential.isSuperseded)
+            Switch(
+              value: credential.isActive,
+              onChanged: isLoading ? null : (_) => onToggle(),
+            ),
+          if (onReplace != null)
+            IconButton(
+              tooltip: 'Substituir referência biométrica',
+              icon: const Icon(Icons.swap_horiz),
+              onPressed: isLoading ? null : onReplace,
+            ),
         ],
       ),
     );

@@ -8,6 +8,8 @@ class PhysicalAccessCredential {
     required this.isActive,
     required this.createdAt,
     required this.updatedAt,
+    this.revision,
+    this.isSuperseded = false,
   });
 
   final String id;
@@ -18,6 +20,10 @@ class PhysicalAccessCredential {
   final bool isActive;
   final DateTime createdAt;
   final DateTime? updatedAt;
+  final int? revision;
+  final bool isSuperseded;
+
+  bool get canReplace => type == 3 && revision != null && !isSuperseded;
 
   factory PhysicalAccessCredential.fromJson(
       Map<String, dynamic> json,
@@ -33,6 +39,8 @@ class PhysicalAccessCredential {
       externalIdentifier:
       json['externalIdentifier'] as String,
       isActive: json['isActive'] as bool,
+      revision: json['revision'] as int?,
+      isSuperseded: json['isSuperseded'] as bool? ?? false,
       createdAt: DateTime.parse(
         json['createdAt'] as String,
       ),

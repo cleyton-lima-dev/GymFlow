@@ -70,6 +70,42 @@ public class PhysicalAccessCredentialsController : ControllerBase
         }
     }
 
+    [HttpPost("student/{studentId:guid}/biometric-replacements")]
+    public async Task<IActionResult> ReplaceBiometric(Guid studentId, BiometricReplacementRequest request)
+    {
+        if (!TryGetIdentity(out var gymId, out var actorUserId))
+            return Unauthorized();
+        try
+        {
+            var result = await _credentialService.ReplaceBiometricAsync(gymId, studentId, actorUserId, request);
+            if (result is null)
+                return NotFound(new { code = "CREDENTIAL_NOT_FOUND", message = "Credencial de origem não encontrada." });
+
+            return StatusCode(result.Value.Replayed ? StatusCodes.Status200OK : StatusCodes.Status201Created,
+                result.Value.Receipt);
+        }
+        catch (ArgumentException)
+        {
+            return BadRequest(new { code = "INVALID_REPLACEMENT", message = "Intenção de substituição inválida." });
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return Forbid();
+        }
+        catch (PhysicalAccessCredentialContentionException)
+        {
+            return Conflict(new { code = "CREDENTIAL_BUSY", message = "Credencial em atualização. Tente novamente." });
+        }
+        catch (BiometricReplacementConflictException ex)
+        {
+            return BiometricConflict(ex.Code);
+        }
+        catch (DbUpdateException ex) when (IsCredentialUniqueConflict(ex, false))
+        {
+            return BiometricConflict("REFERENCE_UNAVAILABLE");
+        }
+    }
+
     [HttpGet("student/{studentId:guid}")]
     public async Task<IActionResult> GetByStudent(
         Guid studentId)
@@ -140,6 +176,10 @@ public class PhysicalAccessCredentialsController : ControllerBase
             }
             return NoContent();
         }
+        catch (BiometricReplacementConflictException ex) when (ex.Code == "CREDENTIAL_SUPERSEDED")
+        {
+            return BiometricConflict(ex.Code);
+        }
         catch (ArgumentException ex)
         {
             return BadRequest(new { message = ex.Message });
@@ -149,6 +189,18 @@ public class PhysicalAccessCredentialsController : ControllerBase
             return CredentialContention();
         }
     }
+
+    private ConflictObjectResult BiometricConflict(string code) =>
+        Conflict(new { code, message = code switch
+        {
+            "STALE_CREDENTIAL" => "A credencial mudou. Atualize a lista antes de confirmar.",
+            "CREDENTIAL_SUPERSEDED" => "Uma credencial substituída não pode ser reutilizada.",
+            "STUDENT_INELIGIBLE" => "Aluno indisponível para substituição.",
+            "INACTIVE_SOURCE" => "A origem inativa exige motivo de perda ou comprometimento.",
+            "SAME_REFERENCE" => "Informe uma referência diferente da origem.",
+            "REFERENCE_UNAVAILABLE" => "A referência informada não está disponível.",
+            _ => "A intenção já está associada a outra operação."
+        } });
 
     private ConflictObjectResult CredentialContention() =>
         Conflict(new { message = "Credencial em atualização. Tente novamente." });
