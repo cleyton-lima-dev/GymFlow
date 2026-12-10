@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using GymFlow.AccessAgent.Abstractions;
 using GymFlow.AccessAgent.Offline;
 using GymFlow.AccessAgent.Security;
@@ -43,7 +44,7 @@ public class AvelriAccessApiClient :
             return null;
         }
 
-        response.EnsureSuccessStatusCode();
+        await EnsureAuthorizationStatusAsync(response, cancellationToken);
 
         return await response.Content
             .ReadFromJsonAsync<AgentLoginResult>(
@@ -89,14 +90,14 @@ public class AvelriAccessApiClient :
                 request,
                 cancellationToken);
 
-        response.EnsureSuccessStatusCode();
+        await EnsureAuthorizationStatusAsync(response, cancellationToken);
 
         var result =
             await response.Content
                 .ReadFromJsonAsync<AccessDecisionResponse>(
                     cancellationToken);
 
-        if (result is null)
+        if (result is null || result.RequestId != attempt.RequestId)
         {
             throw new InvalidOperationException(
                 "A API retornou uma resposta de decisão de acesso inválida.");
@@ -106,7 +107,52 @@ public class AvelriAccessApiClient :
             result.RequestId,
             result.Decision == 1,
             MapReason(result.Reason),
-            result.ProcessedAt);
+            result.ProcessedAt,
+            result.IsFresh);
+    }
+
+    public async Task<IReadOnlyList<AgentOfflineRevalidationResult>> RevalidateOfflineAsync(
+        AgentCredentials credentials, string token, IReadOnlyList<AuthorizationKey> candidates,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post,
+            $"{credentials.ApiBaseUrl.TrimEnd('/')}/api/access-agent/physical-access/offline-revalidation");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        request.Content = JsonContent.Create(candidates.Select(key => new AccessDecisionRequest(
+            key.Attempt.RequestId, key.ProviderKey, key.Attempt.DeviceKey, (int)key.Attempt.CredentialType,
+            key.Attempt.ExternalIdentifier, key.Attempt.OccurredAt)).ToArray());
+        using var response = await _httpClient.SendAsync(request, cancellationToken);
+        await EnsureAuthorizationStatusAsync(response, cancellationToken);
+        return await response.Content.ReadFromJsonAsync<AgentOfflineRevalidationResult[]>(cancellationToken)
+            ?? throw new InvalidOperationException("Resposta de revalidação indisponível.");
+    }
+
+    private static async Task EnsureAuthorizationStatusAsync(HttpResponseMessage response, CancellationToken token)
+    {
+        if (response.StatusCode == HttpStatusCode.Forbidden)
+            throw new AgentScopeBlockedException();
+        if (response.StatusCode == HttpStatusCode.ServiceUnavailable)
+        {
+            try
+            {
+                var body = await response.Content.ReadFromJsonAsync<JsonElement>(token);
+                if (body.ValueKind == JsonValueKind.Object &&
+                    body.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String)
+                {
+                    if (code.GetString() == "GYM_MAINTENANCE") throw new AgentScopeBlockedException();
+                    if (code.GetString() == "PIN_DECISION_UNAVAILABLE") throw new AgentPinDecisionUnavailableException();
+                }
+                if (body.ValueKind == JsonValueKind.Object &&
+                    body.TryGetProperty("message", out var message) && message.ValueKind == JsonValueKind.String &&
+                    message.GetString() == "Decisão de PIN indisponível.")
+                    throw new AgentPinDecisionUnavailableException();
+            }
+            catch (JsonException)
+            {
+                // Gateways can return non-JSON transport failures.
+            }
+        }
+        response.EnsureSuccessStatusCode();
     }
 
     public async Task ConfirmPhysicalPassageAsync(
@@ -236,7 +282,7 @@ public class AvelriAccessApiClient :
                 request,
                 cancellationToken);
 
-        response.EnsureSuccessStatusCode();
+        await EnsureAuthorizationStatusAsync(response, cancellationToken);
 
         var result =
             await response.Content
@@ -288,10 +334,10 @@ public class AvelriAccessApiClient :
             "FinancialRestriction" => 105,
             "ManualBlock" => 106,
             "PlanRestriction" => 107,
-            "OfflineNoCachedPermission" => 108,
+            "OfflineNoCachedPermission" or "OfflineAuthorizationRevoked" => 108,
             "PinRateLimited" => 109,
             _ => throw new InvalidOperationException(
-                $"Motivo de acesso offline desconhecido: {reason}")
+                "Motivo de acesso offline desconhecido.")
         };
     }
 
@@ -309,7 +355,8 @@ public class AvelriAccessApiClient :
         int Reason,
         Guid? StudentId,
         Guid? CredentialId,
-        DateTime ProcessedAt);
+        DateTime ProcessedAt,
+        bool IsFresh = false);
 
     private sealed record AgentLoginRequest(
         Guid AgentId,

@@ -1,4 +1,4 @@
-﻿namespace GymFlow.AccessAgent.Offline;
+namespace GymFlow.AccessAgent.Offline;
 
 public sealed class AccessOfflineStoreOptions
 {
@@ -14,6 +14,8 @@ public sealed class AccessOfflineStoreOptions
             "access-agent.db");
 
     public int PermissionCacheMinutes { get; set; } = 30;
+
+    public int RevalidationIntervalSeconds { get; set; } = 60;
 
     public int SyncBatchSize { get; set; } = 100;
 }

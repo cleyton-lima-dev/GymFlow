@@ -25,6 +25,12 @@ public interface IAvelriAccessApiClient
         DateTime occurredAt,
         CancellationToken cancellationToken);
 
+    Task<IReadOnlyList<AgentOfflineRevalidationResult>> RevalidateOfflineAsync(
+        AgentCredentials credentials, string token, IReadOnlyList<AuthorizationKey> candidates,
+        CancellationToken cancellationToken) =>
+        Task.FromException<IReadOnlyList<AgentOfflineRevalidationResult>>(
+            new NotSupportedException("Revalidação indisponível."));
+
     Task SyncOfflineEventAsync(
         AgentCredentials credentials,
         string token,
@@ -54,7 +60,14 @@ public sealed record AgentAccessDecisionResult(
     Guid RequestId,
     bool Allowed,
     string Reason,
-    DateTime ProcessedAt);
+    DateTime ProcessedAt,
+    bool IsFresh = false);
+
+public sealed record AgentOfflineRevalidationResult(Guid RequestId, string Outcome);
+
+public sealed class AgentScopeBlockedException() : Exception("Escopo de acesso bloqueado pela API.");
+
+public sealed class AgentPinDecisionUnavailableException() : Exception("Decisão de PIN indisponível na API.");
 
 public sealed record AgentDeviceConfiguration(
     string DeviceKey,

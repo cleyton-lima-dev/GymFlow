@@ -6,8 +6,8 @@ using Microsoft.Extensions.Options;
 
 namespace GymFlow.AccessAgent.Offline;
 
-public sealed class SqliteAccessOfflineStore :
-    IAccessOfflineStore
+public sealed partial class SqliteAccessOfflineStore :
+    IAccessOfflineStore, IOfflineAuthorizationJournal
 {
     private readonly AccessOfflineStoreOptions _options;
     private readonly ILocalSensitiveDataProtector _protector;

@@ -64,6 +64,167 @@ public class PhysicalAccessService
         _pinAttemptLimiter = pinAttemptLimiter;
     }
 
+    public async Task<IReadOnlyList<OfflineRevalidationResult>> RevalidateOfflineAsync(
+        Guid gymId, Guid agentId, IReadOnlyList<PhysicalAccessDecisionRequest> entries)
+    {
+        if (entries.Count is < 1 or > 25 || entries.Any(entry => entry is null) ||
+            entries.Select(entry => entry.RequestId).Distinct().Count() != entries.Count)
+            throw new ArgumentException("Lote de revalidação inválido.");
+
+        var results = new List<OfflineRevalidationResult>(entries.Count);
+        foreach (var entry in entries)
+            results.Add(new(entry.RequestId, await RevalidateEntryAsync(gymId, agentId, entry)));
+        return results;
+    }
+
+    private async Task<string> RevalidateEntryAsync(Guid gymId, Guid agentId, PhysicalAccessDecisionRequest entry)
+    {
+        if (entry.RequestId == Guid.Empty || entry.OccurredAt == default ||
+            string.IsNullOrWhiteSpace(entry.ProviderKey) || entry.ProviderKey.Length > 100 ||
+            string.IsNullOrWhiteSpace(entry.DeviceKey) || entry.DeviceKey.Length > 100 ||
+            string.IsNullOrWhiteSpace(entry.ExternalIdentifier) || entry.ExternalIdentifier.Length > 200 ||
+            !Enum.IsDefined(entry.CredentialType))
+            return "proofUnavailable";
+
+        var original = await _eventRepository.GetByRequestIdAsync(gymId, entry.RequestId);
+        if (original is null || original.AccessAgentId != agentId ||
+            original.Source != PhysicalAccessDecisionSource.Online ||
+            original.Decision != PhysicalAccessDecision.Allowed ||
+            original.CredentialId is null || original.RequestFingerprint is null ||
+            !string.Equals(original.DeviceKey, entry.DeviceKey.Trim(), StringComparison.OrdinalIgnoreCase))
+            return "proofUnavailable";
+
+        var identifier = entry.ExternalIdentifier.Trim();
+        var pin = entry.CredentialType == PhysicalAccessCredentialType.PinExternalId;
+        if (pin && (identifier.Length != 4 || !identifier.All(char.IsAsciiDigit)))
+            return "proofUnavailable";
+        var reservation = pin ? await _pinAttemptLimiter.TryReserveAsync(gymId) : null;
+        if (pin && reservation is null)
+            return "proofUnavailable";
+        var invalidProof = false;
+        try
+        {
+            EnsureSameFingerprint(original, CreateRequestFingerprint(gymId, entry.RequestId, agentId,
+                original.DeviceKey, entry.ProviderKey, entry.CredentialType, identifier, entry.OccurredAt,
+                PhysicalAccessDecisionSource.Online, null, null, null));
+        }
+        catch (PhysicalAccessOriginConflictException)
+        {
+            invalidProof = true;
+            return "proofUnavailable";
+        }
+        finally
+        {
+            if (reservation is not null)
+                await _pinAttemptLimiter.CompleteAsync(reservation, invalidProof);
+        }
+
+        try
+        {
+            await ResolveConfiguredDeviceKeyAsync(gymId, agentId, entry.DeviceKey, entry.ProviderKey,
+                requireEnabled: true);
+        }
+        catch (PhysicalAccessOriginConflictException)
+        {
+            return "denied";
+        }
+
+        var evaluation = await EvaluateEligibilityAsync(gymId, entry.ProviderKey.Trim(), entry.CredentialType,
+            pin ? _pinProtector.ComputeLookupHash(gymId, identifier) : identifier);
+        return evaluation.Decision == PhysicalAccessDecision.Allowed &&
+            evaluation.CredentialId == original.CredentialId && evaluation.StudentId == original.StudentId
+            ? "allowed" : "denied";
+    }
+
+    private sealed record Eligibility(Guid? StudentId, Guid? CredentialId,
+        PhysicalAccessDecision Decision, PhysicalAccessDecisionReason Reason);
+
+    private async Task<Eligibility> EvaluateEligibilityAsync(Guid gymId, string providerKey,
+        PhysicalAccessCredentialType type, string identifier)
+    {
+        var credential =
+            await _credentialRepository
+                .GetByExternalIdentifierAsync(
+                    gymId,
+                    providerKey,
+                    type,
+                    identifier);
+
+        if (credential is null)
+        {
+            return new(null, null, PhysicalAccessDecision.Denied, PhysicalAccessDecisionReason.CredentialNotFound);
+        }
+
+        if (!credential.IsActive)
+        {
+            return new(credential.StudentId, credential.Id, PhysicalAccessDecision.Denied, PhysicalAccessDecisionReason.CredentialInactive);
+        }
+
+        var student = credential.Student;
+
+        if (student.ArchivedAt is not null)
+        {
+            return new(student.Id, credential.Id, PhysicalAccessDecision.Denied, PhysicalAccessDecisionReason.StudentArchived);
+        }
+
+        if (!student.IsActive)
+        {
+            return new(student.Id, credential.Id, PhysicalAccessDecision.Denied, PhysicalAccessDecisionReason.StudentInactive);
+        }
+
+        var accessOverride =
+            await _overrideRepository.GetByStudentAsync(
+                student.Id,
+                gymId);
+
+        if (accessOverride?.Type ==
+            PhysicalAccessOverrideType.Block)
+        {
+            return new(student.Id, credential.Id, PhysicalAccessDecision.Denied, PhysicalAccessDecisionReason.ManualBlock);
+        }
+
+        if (accessOverride?.Type ==
+            PhysicalAccessOverrideType.Allow)
+        {
+            return new(student.Id, credential.Id, PhysicalAccessDecision.Allowed, PhysicalAccessDecisionReason.ManualOverride);
+        }
+
+        // Shared physical access does not require ERP enrollment or payment.
+        // Resolve the authenticated tenant policy before granting this exception.
+        if (!_erpPolicy.IsEnabled(gymId))
+        {
+            return new(student.Id, credential.Id, PhysicalAccessDecision.Allowed, PhysicalAccessDecisionReason.Eligible);
+        }
+
+        var today = GetToday(gymId);
+
+        var enrollment =
+            await _enrollmentRepository
+                .GetActiveByStudentAsync(
+                    student.Id,
+                    gymId,
+                    today);
+
+        if (enrollment is null)
+        {
+            return new(student.Id, credential.Id, PhysicalAccessDecision.Denied, PhysicalAccessDecisionReason.NoValidEnrollment);
+        }
+
+        var charge =
+            await _chargeRepository
+                .GetByEnrollmentIdAsync(
+                    enrollment.Id,
+                    gymId);
+
+        if (charge is null ||
+            charge.Status != ChargeStatus.Paid)
+        {
+            return new(student.Id, credential.Id, PhysicalAccessDecision.Denied, PhysicalAccessDecisionReason.FinancialRestriction);
+        }
+
+        return new(student.Id, credential.Id, PhysicalAccessDecision.Allowed, PhysicalAccessDecisionReason.Eligible);
+    }
+
     public Task<PhysicalAccessDecisionResponse> DecideAsync(
         Guid gymId,
         PhysicalAccessDecisionRequest request) =>
@@ -160,162 +321,14 @@ public class PhysicalAccessService
 
         try
         {
-        if (reservation is not null)
-            identifier = _pinProtector.ComputeLookupHash(gymId, identifier);
+            if (reservation is not null)
+                identifier = _pinProtector.ComputeLookupHash(gymId, identifier);
 
-        var credential =
-            await _credentialRepository
-                .GetByExternalIdentifierAsync(
-                    gymId,
-                    request.ProviderKey.Trim(),
-                    request.CredentialType,
-                    identifier);
-
-        if (credential is null)
-        {
-            pinFailed = reservation is not null;
-
-            return await RegisterDecisionAsync(
-                gymId,
-                request,
-                null,
-                null,
-                PhysicalAccessDecision.Denied,
-                PhysicalAccessDecisionReason.CredentialNotFound,
-                accessAgentId, deviceKey, requestFingerprint);
-        }
-
-        if (!credential.IsActive)
-        {
-            return await RegisterDecisionAsync(
-                gymId,
-                request,
-                credential.StudentId,
-                credential.Id,
-                PhysicalAccessDecision.Denied,
-                PhysicalAccessDecisionReason.CredentialInactive,
-                accessAgentId, deviceKey, requestFingerprint);
-        }
-
-        var student = credential.Student;
-
-        if (student.ArchivedAt is not null)
-        {
-            return await RegisterDecisionAsync(
-                gymId,
-                request,
-                student.Id,
-                credential.Id,
-                PhysicalAccessDecision.Denied,
-                PhysicalAccessDecisionReason.StudentArchived,
-                accessAgentId, deviceKey, requestFingerprint);
-        }
-
-        if (!student.IsActive)
-        {
-            return await RegisterDecisionAsync(
-                gymId,
-                request,
-                student.Id,
-                credential.Id,
-                PhysicalAccessDecision.Denied,
-                PhysicalAccessDecisionReason.StudentInactive,
-                accessAgentId, deviceKey, requestFingerprint);
-        }
-
-        var accessOverride =
-            await _overrideRepository.GetByStudentAsync(
-                student.Id,
-                gymId);
-
-        if (accessOverride?.Type ==
-            PhysicalAccessOverrideType.Block)
-        {
-            return await RegisterDecisionAsync(
-                gymId,
-                request,
-                student.Id,
-                credential.Id,
-                PhysicalAccessDecision.Denied,
-                PhysicalAccessDecisionReason.ManualBlock,
-                accessAgentId, deviceKey, requestFingerprint);
-        }
-
-        if (accessOverride?.Type ==
-            PhysicalAccessOverrideType.Allow)
-        {
-            return await RegisterDecisionAsync(
-                gymId,
-                request,
-                student.Id,
-                credential.Id,
-                PhysicalAccessDecision.Allowed,
-                PhysicalAccessDecisionReason.ManualOverride,
-                accessAgentId, deviceKey, requestFingerprint);
-        }
-
-        // Shared physical access does not require ERP enrollment or payment.
-        // Resolve the authenticated tenant policy before granting this exception.
-        if (!_erpPolicy.IsEnabled(gymId))
-        {
-            return await RegisterDecisionAsync(
-                gymId,
-                request,
-                student.Id,
-                credential.Id,
-                PhysicalAccessDecision.Allowed,
-                PhysicalAccessDecisionReason.Eligible,
-                accessAgentId, deviceKey, requestFingerprint);
-        }
-
-        var today = GetToday(gymId);
-
-        var enrollment =
-            await _enrollmentRepository
-                .GetActiveByStudentAsync(
-                    student.Id,
-                    gymId,
-                    today);
-
-        if (enrollment is null)
-        {
-            return await RegisterDecisionAsync(
-                gymId,
-                request,
-                student.Id,
-                credential.Id,
-                PhysicalAccessDecision.Denied,
-                PhysicalAccessDecisionReason.NoValidEnrollment,
-                accessAgentId, deviceKey, requestFingerprint);
-        }
-
-        var charge =
-            await _chargeRepository
-                .GetByEnrollmentIdAsync(
-                    enrollment.Id,
-                    gymId);
-
-        if (charge is null ||
-            charge.Status != ChargeStatus.Paid)
-        {
-            return await RegisterDecisionAsync(
-                gymId,
-                request,
-                student.Id,
-                credential.Id,
-                PhysicalAccessDecision.Denied,
-                PhysicalAccessDecisionReason.FinancialRestriction,
-                accessAgentId, deviceKey, requestFingerprint);
-        }
-
-        return await RegisterDecisionAsync(
-            gymId,
-            request,
-            student.Id,
-            credential.Id,
-            PhysicalAccessDecision.Allowed,
-            PhysicalAccessDecisionReason.Eligible,
-            accessAgentId, deviceKey, requestFingerprint);
+            var eligibility = await EvaluateEligibilityAsync(gymId, request.ProviderKey.Trim(),
+                request.CredentialType, identifier);
+            pinFailed = reservation is not null && eligibility.Reason == PhysicalAccessDecisionReason.CredentialNotFound;
+            return await RegisterDecisionAsync(gymId, request, eligibility.StudentId, eligibility.CredentialId,
+                eligibility.Decision, eligibility.Reason, accessAgentId, deviceKey, requestFingerprint);
         }
         finally
         {
@@ -607,7 +620,9 @@ public class PhysicalAccessService
         EnsureSameOrigin(persistedEvent, accessAgentId, deviceKey);
         EnsureSameFingerprint(persistedEvent, requestFingerprint);
 
-        return ToResponse(persistedEvent);
+        var response = ToResponse(persistedEvent);
+        response.IsFresh = persistedEvent.Id == accessEvent.Id;
+        return response;
     }
 
     private async Task<string> ResolveConfiguredDeviceKeyAsync(

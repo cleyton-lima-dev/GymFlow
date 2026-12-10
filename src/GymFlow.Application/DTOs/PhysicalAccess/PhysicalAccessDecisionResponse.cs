@@ -15,4 +15,8 @@ public class PhysicalAccessDecisionResponse
     public Guid? CredentialId { get; set; }
 
     public DateTime ProcessedAt { get; set; }
+
+    public bool IsFresh { get; set; }
 }
+
+public sealed record OfflineRevalidationResult(Guid RequestId, string Outcome);
