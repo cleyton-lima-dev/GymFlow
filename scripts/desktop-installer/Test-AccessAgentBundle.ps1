@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
-    [string]$PackagePath = (Join-Path $PSScriptRoot '..\..\artifacts\access-agent\Avelri-AccessAgent-2026.11.24-win-x64.zip'),
-    [string]$ExpectedPackageSha256 = '4204750233E9AC59997D6BDD7134873AFC41CC20A791A8883C89B29D2A2176A2'
+    [Parameter(Mandatory = $true)][string]$PackagePath,
+    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedPackageSha256,
+    [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-f]{40}$')][string]$SourceCommit
 )
 
 Set-StrictMode -Version Latest
@@ -26,6 +27,9 @@ $package = Get-Item -LiteralPath $PackagePath
 $packageHash = (Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256).Hash
 Assert-Condition ($packageHash -ieq $ExpectedPackageSha256) 'The prevalidated AccessAgent ZIP hash changed.'
 
+Import-Module (Join-Path $PSScriptRoot 'AccessAgentBundleMetadata.psm1') -Force
+$sourceTree = & git -C $repoRoot rev-parse --verify ($SourceCommit + '^{tree}')
+Assert-Condition ($LASTEXITCODE -eq 0) 'The expected Agent source tree is unavailable.'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [IO.Compression.ZipFile]::OpenRead($package.FullName)
 try {
@@ -62,16 +66,11 @@ try {
     finally { $settingsReader.Dispose() }
     Assert-Condition ($settings.Devices.ToletusLiteNet2.EnablePhysicalPassageConfirmation -eq $false) 'Physical passage confirmation is not disabled by default.'
 
-    $buildInfoReader = [IO.StreamReader]::new($buildInfoEntry.Open())
-    try { $buildInfo = $buildInfoReader.ReadToEnd() }
-    finally { $buildInfoReader.Dispose() }
-    Assert-Condition ($buildInfo -match '(?m)^RuntimeIdentifier=win-x64\s*$' -and
-        $buildInfo -match '(?m)^Deployment=self-contained\s*$' -and
-        $buildInfo -match '(?m)^ApiBaseUrl=specified at installation; not embedded\s*$') 'The Agent package provenance does not match the validated win-x64 distribution.'
+    $null = Assert-AvelriAccessAgentBuildIdentity -Archive $archive -SourceCommit $SourceCommit -SourceTree $sourceTree
 }
 finally { $archive.Dispose() }
 
-$productionIss = [IO.File]::ReadAllText($productionIssPath)
+$productionIss = [IO.File]::ReadAllText($productionIssPath).Replace("`r`n", "`n")
 $buildScript = [IO.File]::ReadAllText($buildScriptPath)
 $provisioner = [IO.File]::ReadAllText($provisionerPath)
 $pairingAction = [IO.File]::ReadAllText($pairingActionPath)

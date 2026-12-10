@@ -26,10 +26,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 Import-Module (Join-Path $PSScriptRoot 'DistributionLegal.psm1') -Force
-$distributionLegal = Get-AvelriApprovedDistributionLegalInputs -ApprovalPath $DistributionLegalApprovalPath
+$distributionLegal = Get-AvelriApprovedDistributionLegalInputs -ApprovalPath $DistributionLegalApprovalPath -RequireNoticesInventoryPin
 if ($distributionLegal.NoticesSourceCommit -cne $SourceCommit) {
     throw 'The third-party notice inventory must correspond to the selected SourceCommit.'
 }
+$node = (Get-Command node -CommandType Application | Select-Object -First 1).Source
+$desktopNoticesVerifier = Join-Path $PSScriptRoot 'Export-DesktopDistributionNotices.mjs'
 Import-Module (Join-Path $PSScriptRoot 'ProductionToolchain.psm1') -Force
 $visualStudioInstance = Resolve-AvelriStableVisualStudio
 $stableToolchain = Get-AvelriStableToolchain -VisualStudioInstance $visualStudioInstance
@@ -161,6 +163,9 @@ if ($vcRedistItem.Length -eq 0 -or
     throw 'The Visual C++ Redistributable failed pinned SHA-256, version, or Microsoft Authenticode verification.'
 }
 
+Import-Module (Join-Path $PSScriptRoot 'AccessAgentBundleMetadata.psm1') -Force
+$agentSourceTree = & git -C $repoRoot rev-parse --verify ($SourceCommit + '^{tree}')
+if ($LASTEXITCODE -ne 0) { throw 'The expected Agent source tree is unavailable.' }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $agentArchive = [IO.Compression.ZipFile]::OpenRead($AccessAgentPackagePath)
 try {
@@ -200,17 +205,7 @@ try {
         if ($actualHash -ine $expectedHash) { throw 'An AccessAgent archive entry failed its SHA-256 check.' }
     }
 
-    $buildInfoReader = [IO.StreamReader]::new($agentBuildInfoEntry.Open())
-    try { $agentBuildInfo = $buildInfoReader.ReadToEnd() }
-    finally { $buildInfoReader.Dispose() }
-    $agentVersionMatch = [regex]::Match($agentBuildInfo, '(?m)^AssemblyFileVersion=(?<value>\d+\.\d+\.\d+\.\d+)\s*$')
-    if (-not $agentVersionMatch.Success -or
-        $agentBuildInfo -notmatch '(?m)^TargetFramework=net10\.0\s*$' -or
-        $agentBuildInfo -notmatch '(?m)^RuntimeIdentifier=win-x64\s*$' -or
-        $agentBuildInfo -notmatch '(?m)^Deployment=self-contained\s*$' -or
-        $agentBuildInfo -notmatch '(?m)^ApiBaseUrl=specified at installation; not embedded\s*$') {
-        throw 'The bundled AccessAgent is not the expected self-contained win-x64 production package.'
-    }
+    $accessAgentVersion = Assert-AvelriAccessAgentBuildIdentity -Archive $agentArchive -SourceCommit $SourceCommit -SourceTree $agentSourceTree
 
     $settingsReader = [IO.StreamReader]::new($agentSettingsEntry.Open())
     try { $agentSettings = $settingsReader.ReadToEnd() | ConvertFrom-Json }
@@ -219,7 +214,6 @@ try {
         throw 'The bundled AccessAgent must keep physical passage confirmation disabled by default.'
     }
 
-    $accessAgentVersion = $agentVersionMatch.Groups['value'].Value
     $accessAgentPackageBytes = (Get-Item -LiteralPath $AccessAgentPackagePath).Length
 }
 finally { $agentArchive.Dispose() }
@@ -426,6 +420,7 @@ try {
         ('CMAKE_TOOLCHAIN_FILE=' + $cmakeToolchainFile)
         ('flutter ' + ($flutterConfigureArgs -join ' '))
         ('flutter ' + ($flutterBuildArgs -join ' '))
+        'node Export-DesktopDistributionNotices.mjs --verify-run <runRoot> --approved-inventory <approvedNotices>/inventory.json --inventory-sha256 <humanApprovedSHA256>'
         ('ISCC.exe /DAppSource=<ReleaseDir> /DBuildMetadata=<BuildInfo> /DInstallerOutput=<InstallerDir> /DAppVersion=' +
             $appVersion + ' /DBuildNumber=' + $buildNumber + ' /DCommitShort=' + $commitShort +
             ' /DVCRedistPath=<VerifiedOfflineRedistributable> AvelriGestao-Production.iss')
@@ -482,6 +477,43 @@ try {
         throw ('Bundled Visual C++ Redistributable ' + $vcRedistVersion +
             ' is older than the MSVC runtime required by this build: ' + $minimumRuntimeForBuild + '.')
     }
+    $desktopVersion = "$appVersion+$buildNumber"
+    $desktopExecutable = $releaseExecutables[0]
+    $versionInfo = $desktopExecutable.VersionInfo
+    $compiledVersion = '{0}.{1}.{2}+{3}' -f $versionInfo.FileMajorPart, $versionInfo.FileMinorPart,
+        $versionInfo.FileBuildPart, $versionInfo.FilePrivatePart
+    if ($compiledVersion -cne $desktopVersion) { throw 'The final Desktop executable version differs from pubspec.yaml.' }
+
+    $buildEvidence = [ordered]@{
+        Result = 'PASS'
+        SourceCommit = $resolvedCommit
+        DesktopVersion = $desktopVersion
+        SourceArchiveSHA256 = (Get-FileHash -LiteralPath $sourceArchive -Algorithm SHA256).Hash
+        Flutter = $flutterVersionInfo
+        Executable = @{
+            Path = $desktopExecutable.FullName
+            FileVersion = $compiledVersion
+            Bytes = $desktopExecutable.Length
+            SHA256 = (Get-FileHash -LiteralPath $desktopExecutable.FullName -Algorithm SHA256).Hash
+        }
+    }
+    $buildEvidence | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $runRoot 'local-build-evidence.json') -Encoding utf8
+
+    $verifiedNoticesDirectory = Join-Path $runRoot 'verified-notices'
+    New-Item -ItemType Directory -Path $verifiedNoticesDirectory | Out-Null
+    foreach ($name in @('inventory.json', 'THIRD-PARTY-NOTICES.txt', 'COMPONENT-LICENSES.txt', 'FLUTTER-ENGINE-LICENSE.txt')) {
+        Copy-Item -LiteralPath (Join-Path $distributionLegal.NoticesDirectory $name) -Destination $verifiedNoticesDirectory
+    }
+    $verifiedInventoryPath = Join-Path $verifiedNoticesDirectory 'inventory.json'
+    $noticesVerificationLog = Join-Path $runRoot 'desktop-notices-verification.log'
+    & $node $desktopNoticesVerifier --verify-run $runRoot --approved-inventory $verifiedInventoryPath `
+        --inventory-sha256 $distributionLegal.NoticesInventorySHA256 *> $noticesVerificationLog
+    $noticesVerificationExitCode = $LASTEXITCODE
+    Add-ExitCodeEvidence -Stage 'desktop_notices_verification' -ExitCode $noticesVerificationExitCode
+    if ($noticesVerificationExitCode -ne 0) {
+        throw "Final Desktop notices or composition failed verification; see $noticesVerificationLog."
+    }
+
     $buildMetadata = Join-Path $runRoot 'Avelri-Build-Info.txt'
     $metadataLines = @(
         'Product=Avelri Gestao'
@@ -502,6 +534,8 @@ try {
         ('TermsSHA256=' + $distributionLegal.SHA256)
         ('LegalApprovalSHA256=' + $distributionLegal.ApprovalSHA256)
         ('ThirdPartyNoticesInventorySHA256=' + $distributionLegal.NoticesInventorySHA256)
+        ('DesktopNoticesVerifierSHA256=' + (Get-FileHash -LiteralPath $desktopNoticesVerifier -Algorithm SHA256).Hash)
+        ('DesktopNoticesVerificationLogSHA256=' + (Get-FileHash -LiteralPath $noticesVerificationLog -Algorithm SHA256).Hash)
         ('InstallerScriptSHA256=' + (Get-FileHash -LiteralPath $productionIss -Algorithm SHA256).Hash)
         ('VCRedistHelperSHA256=' + (Get-FileHash -LiteralPath $vcRedistHelper -Algorithm SHA256).Hash)
         ('VCRedistVersion=' + $vcRedistVersion)
@@ -556,7 +590,7 @@ try {
         ('/DAvelriTermsFile="' + $distributionLegal.TermsPath + '"') `
         ('/DAvelriTermsRevision="' + $distributionLegal.Revision + '"') `
         ('/DAvelriTermsSha256="' + $distributionLegal.SHA256 + '"') `
-        ('/DAvelriThirdPartyNoticesDir="' + $distributionLegal.NoticesDirectory + '"') `
+        ('/DAvelriThirdPartyNoticesDir="' + $verifiedNoticesDirectory + '"') `
         '/DAvelriTermsApproved=1' `
         '/DMicrosoftRedistributionRightsConfirmed=1' `
         $productionIss *> $compilerLog
