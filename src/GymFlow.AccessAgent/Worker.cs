@@ -73,7 +73,8 @@ public class Worker : BackgroundService
                         attempt,
                         token);
 
-                await adapter.ApplyDecisionAsync(
+                decision = await _accessDecisionService.ApplyAsync(
+                    adapter,
                     attempt,
                     decision,
                     token);

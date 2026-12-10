@@ -9,6 +9,12 @@ using GymFlow.AccessAgent.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting.WindowsServices;
 
+if (OfflineEmergencyCommand.IsRequested(args))
+{
+    Environment.ExitCode = await OfflineEmergencyCommand.RunAsync(args);
+    return;
+}
+
 var pairingMode =
     AgentPairingBootstrap
         .IsPairingRequested(args);
@@ -60,10 +66,9 @@ builder.Services
         ILocalSensitiveDataProtector,
         WindowsLocalSensitiveDataProtector>();
 
-builder.Services
-    .AddSingleton<
-        IAccessDecisionService,
-        AccessDecisionService>();
+builder.Services.AddSingleton<AccessDecisionService>();
+builder.Services.AddSingleton<IAccessDecisionService>(services =>
+    services.GetRequiredService<AccessDecisionService>());
 
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<IPinAttemptLimiter, SqlitePinAttemptLimiter>();
@@ -91,10 +96,10 @@ builder.Services.Configure<AccessOfflineStoreOptions>(
     builder.Configuration.GetSection(
         AccessOfflineStoreOptions.SectionName));
 
-builder.Services
-    .AddSingleton<
-        IAccessOfflineStore,
-        SqliteAccessOfflineStore>();
+builder.Services.AddSingleton<SqliteAccessOfflineStore>();
+builder.Services.AddSingleton<IAccessOfflineStore>(services => services.GetRequiredService<SqliteAccessOfflineStore>());
+builder.Services.AddSingleton<IOfflineAuthorizationJournal>(services =>
+    services.GetRequiredService<SqliteAccessOfflineStore>());
 
 builder.Services
     .AddSingleton<

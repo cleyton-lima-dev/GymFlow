@@ -4,6 +4,7 @@ using GymFlow.Application.Exceptions;
 using GymFlow.Application.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 
 namespace GymFlow.Api.Controllers;
 
@@ -41,7 +42,24 @@ public class AccessAgentPhysicalAccessController : ControllerBase
         catch (InvalidOperationException)
         {
             return StatusCode(StatusCodes.Status503ServiceUnavailable,
-                new { message = "Decisão de PIN indisponível." });
+                new { code = "PIN_DECISION_UNAVAILABLE", message = "Decisão de PIN indisponível." });
+        }
+    }
+
+    [EnableRateLimiting("offline-revalidation")]
+    [RequestSizeLimit(32_768)]
+    [HttpPost("offline-revalidation")]
+    public async Task<IActionResult> RevalidateOffline([FromBody] List<PhysicalAccessDecisionRequest> entries)
+    {
+        if (!TryGetIdentity(out var gymId, out var agentId))
+            return Unauthorized();
+        try
+        {
+            return Ok(await _physicalAccessService.RevalidateOfflineAsync(gymId, agentId, entries));
+        }
+        catch (ArgumentException)
+        {
+            return BadRequest(new { message = "Lote de revalidação inválido." });
         }
     }
 

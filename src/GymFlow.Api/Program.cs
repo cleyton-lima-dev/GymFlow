@@ -1,4 +1,4 @@
-﻿using GymFlow.Application.DependencyInjection;
+using GymFlow.Application.DependencyInjection;
 using GymFlow.Infrastructure.DependencyInjection;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
@@ -355,6 +355,16 @@ builder.Services.AddAuthorization(options =>
 
 builder.Services.AddRateLimiter(options =>
 {
+    options.AddPolicy("offline-revalidation", context =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            (context.User.FindFirst("gym_id")?.Value, context.User.FindFirst(ClaimTypes.NameIdentifier)?.Value),
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 4,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            }));
+
     options.RejectionStatusCode =
         StatusCodes.Status429TooManyRequests;
 
@@ -382,6 +392,14 @@ builder.Services.AddRateLimiter(options =>
     options.OnRejected =
         async (context, cancellationToken) =>
         {
+            if (context.HttpContext.GetEndpoint()?.Metadata.GetMetadata<EnableRateLimitingAttribute>()?
+                .PolicyName == "offline-revalidation")
+            {
+                await context.HttpContext.Response.WriteAsJsonAsync(
+                    new { message = "Limite de revalidação atingido." }, cancellationToken);
+                return;
+            }
+
             var logger =
                 context.HttpContext.RequestServices
                     .GetRequiredService<ILoggerFactory>()
@@ -429,9 +447,8 @@ app.UseCors("AvelriWeb");
 
 app.UseRouting();
 
-app.UseRateLimiter();
-
 app.UseAuthentication();
+app.UseRateLimiter();
 
 app.UseMiddleware<GymMaintenanceMiddleware>();
 

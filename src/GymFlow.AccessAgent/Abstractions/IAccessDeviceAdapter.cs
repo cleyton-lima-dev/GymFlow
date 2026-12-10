@@ -48,4 +48,7 @@ public enum AccessCredentialType
 
 public sealed record AccessDeviceDecision(
     bool Allowed,
-    string Reason);
+    string Reason)
+{
+    public string? AuthorizationRevision { get; init; }
+}

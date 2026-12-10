@@ -1,4 +1,6 @@
-﻿using Microsoft.Extensions.Options;
+using GymFlow.AccessAgent.Offline;
+using GymFlow.AccessAgent.Services;
+using Microsoft.Extensions.Options;
 
 namespace GymFlow.AccessAgent.ControlPlane;
 
@@ -14,11 +16,18 @@ public sealed class AccessControlPlaneSyncWorker :
     private readonly ILogger<AccessControlPlaneSyncWorker>
         _logger;
 
+    private readonly AccessDecisionService _decisions;
+    private readonly AccessOfflineStoreOptions _offlineOptions;
+
     public AccessControlPlaneSyncWorker(
         IAccessControlPlaneSyncService syncService,
         IOptions<AccessControlPlaneOptions> options,
-        ILogger<AccessControlPlaneSyncWorker> logger)
+        ILogger<AccessControlPlaneSyncWorker> logger,
+        AccessDecisionService decisions,
+        IOptions<AccessOfflineStoreOptions> offlineOptions)
     {
+        _decisions = decisions;
+        _offlineOptions = offlineOptions.Value;
         _syncService = syncService;
         _options = options.Value;
         _logger = logger;
@@ -31,7 +40,7 @@ public sealed class AccessControlPlaneSyncWorker :
             TimeSpan.FromSeconds(
                 Math.Max(
                     15,
-                    _options.HeartbeatIntervalSeconds));
+                    Math.Min(_options.HeartbeatIntervalSeconds, _offlineOptions.RevalidationIntervalSeconds)));
 
         var failureAlreadyLogged =
             false;
@@ -40,9 +49,9 @@ public sealed class AccessControlPlaneSyncWorker :
         {
             try
             {
-                var synchronized =
-                    await _syncService.SyncAsync(
-                        stoppingToken);
+                var synchronized = false;
+                await _decisions.ObserveControlPlaneAsync(failureAlreadyLogged, async () =>
+                    synchronized = await _syncService.SyncAsync(stoppingToken), stoppingToken);
 
                 if (!synchronized)
                 {
@@ -72,24 +81,22 @@ public sealed class AccessControlPlaneSyncWorker :
             {
                 break;
             }
-            catch (HttpRequestException ex)
+            catch (HttpRequestException)
             {
                 if (!failureAlreadyLogged)
                 {
                     _logger.LogWarning(
-                        ex,
                         "API Avelri indisponível para o plano de controle. O Agent continuará usando a última configuração local válida.");
 
                     failureAlreadyLogged =
                         true;
                 }
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 if (!failureAlreadyLogged)
                 {
                     _logger.LogError(
-                        ex,
                         "Falha inesperada na sincronização do plano de controle do Access Agent.");
 
                     failureAlreadyLogged =
