@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using GymFlow.Application.DTOs.CheckIns;
+using GymFlow.Application.Exceptions;
 using GymFlow.Application.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -38,6 +39,10 @@ public class AccessAgentCheckInsController : ControllerBase
         catch (ArgumentException ex)
         {
             return BadRequest(new { message = ex.Message });
+        }
+        catch (OfflinePhysicalPassageNotEligibleException ex)
+        {
+            return Conflict(new { code = OfflinePhysicalPassageNotEligibleException.ErrorCode, message = ex.Message });
         }
         catch (InvalidOperationException ex)
         {

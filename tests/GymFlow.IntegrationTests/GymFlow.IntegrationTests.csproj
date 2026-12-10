@@ -1,7 +1,8 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
 	<PropertyGroup>
 		<TargetFramework>net10.0</TargetFramework>
+		<TargetFramework Condition="'$(RunA410PassageIntegration)' == 'true'">net10.0-windows</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
 		<IsPackable>false</IsPackable>
@@ -32,6 +33,13 @@
 		<None Include="..\..\desktop\assets\import_templates\*.csv"
 		      Link="import_templates\%(Filename)%(Extension)"
 		      CopyToOutputDirectory="PreserveNewest" />
+	</ItemGroup>
+
+	<ItemGroup Condition="'$(RunA410PassageIntegration)' == 'true'">
+		<ProjectReference Include="..\..\src\GymFlow.AccessAgent\GymFlow.AccessAgent.csproj" Aliases="A410Agent" />
+	</ItemGroup>
+	<ItemGroup Condition="'$(RunA410PassageIntegration)' != 'true'">
+		<Compile Remove="Security\Issue158A410PassageIntegrationTests.cs" />
 	</ItemGroup>
 
 	<ItemGroup>

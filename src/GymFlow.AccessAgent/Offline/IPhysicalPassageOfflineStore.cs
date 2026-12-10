@@ -17,6 +17,8 @@ public interface IPhysicalPassageOfflineStore
     Task<int> CountPendingAsync(
         CancellationToken cancellationToken);
 
+    Task MarkOfflineRejectedAsync(Guid requestId, DateTime terminalAt, CancellationToken cancellationToken);
+
     Task MarkSyncedAsync(
         Guid requestId,
         DateTime syncedAt,

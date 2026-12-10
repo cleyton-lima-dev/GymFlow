@@ -191,7 +191,37 @@ public class AvelriAccessApiClient :
                 request,
                 cancellationToken);
 
+        if (response.StatusCode == HttpStatusCode.Conflict &&
+            await IsOfflinePassageRejectionAsync(response.Content, cancellationToken))
+            throw new OfflinePhysicalPassageRejectedException();
+
         response.EnsureSuccessStatusCode();
+    }
+
+    private static async Task<bool> IsOfflinePassageRejectionAsync(HttpContent content, CancellationToken token)
+    {
+        var mediaType = content.Headers.ContentType?.MediaType;
+        if (mediaType is null ||
+            (!mediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase) &&
+             !mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase)))
+            return false;
+
+        try
+        {
+            await using var stream = await content.ReadAsStreamAsync(token);
+            using var json = await JsonDocument.ParseAsync(stream, cancellationToken: token);
+            var body = json.RootElement;
+            if (body.ValueKind != JsonValueKind.Object) return false;
+            var codes = body.EnumerateObject().Where(property =>
+                string.Equals(property.Name, "code", StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+            return codes.Length == 1 && codes[0].Name == "code" &&
+                codes[0].Value.ValueKind == JsonValueKind.String &&
+                codes[0].Value.GetString() == OfflinePhysicalPassageRejectedException.ErrorCode;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     public async Task SyncOfflineEventAsync(

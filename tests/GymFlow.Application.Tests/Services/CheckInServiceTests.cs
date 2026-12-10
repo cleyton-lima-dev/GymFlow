@@ -469,7 +469,7 @@ public class CheckInServiceTests
                 OccurredAt = DateTime.UtcNow.AddMinutes(-1), ProcessedAt = DateTime.UtcNow
             });
 
-        await Assert.ThrowsAsync<GymFlow.Application.Exceptions.PhysicalAccessOriginConflictException>(
+        await Assert.ThrowsAsync<GymFlow.Application.Exceptions.OfflinePhysicalPassageNotEligibleException>(
             () => _service.CreateFromPhysicalPassageAsync(gymId, agentId,
                 new ConfirmPhysicalPassageRequest
                 {
