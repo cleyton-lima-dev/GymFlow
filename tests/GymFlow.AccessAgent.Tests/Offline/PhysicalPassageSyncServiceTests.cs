@@ -240,6 +240,108 @@ public class PhysicalPassageSyncServiceTests
                 Arg.Any<DateTime>());
     }
 
+    [Fact]
+    public async Task TerminalRejectionAfterTokenRefreshIsPersistedBeforeNextPassage()
+    {
+        var terminal = CreatePassage();
+        var next = CreatePassage();
+        var ct = CancellationToken.None;
+        var tokens = new List<string?>();
+        var responseCount = 0;
+        using var http = new HttpClient(new PassageHttpHandler(request =>
+        {
+            tokens.Add(request.Headers.Authorization?.Parameter);
+            responseCount++;
+            return responseCount switch
+            {
+                1 => Task.FromResult(PassageResponse(HttpStatusCode.Unauthorized)),
+                2 => Task.FromResult(PassageResponse(HttpStatusCode.Conflict, TerminalBody)),
+                3 => Task.FromResult(PassageResponse(HttpStatusCode.OK)),
+                _ => throw new InvalidOperationException("Unexpected request")
+            };
+        }));
+        var dependencies = CreateDependencies(new AvelriAccessApiClient(http));
+        dependencies.PassageStore.GetPendingAsync(100, ct).Returns([terminal, next]);
+        dependencies.SessionService.GetTokenAsync(dependencies.Credentials, ct).Returns("synthetic-old", "synthetic-new");
+        dependencies.PassageStore.MarkOfflineRejectedAsync(terminal.RequestId, Arg.Any<DateTime>(), ct)
+            .Returns(_ =>
+            {
+                Assert.Equal(2, responseCount);
+                return Task.CompletedTask;
+            });
+
+        Assert.Equal(1, await dependencies.Service.SyncPendingAsync(ct));
+        Assert.Equal(new[] { "synthetic-old", "synthetic-new", "synthetic-new" }, tokens);
+        dependencies.SessionService.Received(1).InvalidateToken();
+        await dependencies.PassageStore.Received(1).MarkOfflineRejectedAsync(terminal.RequestId, Arg.Any<DateTime>(), ct);
+        await dependencies.PassageStore.Received(1).MarkSyncedAsync(next.RequestId, Arg.Any<DateTime>(), ct);
+        await dependencies.PassageStore.DidNotReceive().MarkSyncedAsync(terminal.RequestId, Arg.Any<DateTime>(), ct);
+    }
+
+    [Theory]
+    [InlineData(409, "{\"message\":\"generic conflict\"}")]
+    [InlineData(409, "{\"code\":\"UNKNOWN\"}")]
+    [InlineData(409, "{\"code\":\"OFFLINE_PASSAGE_NOT_ELIGIBLE\",\"code\":\"UNKNOWN\"}")]
+    [InlineData(409, "{")]
+    [InlineData(404, TerminalBody)]
+    [InlineData(503, TerminalBody)]
+    [InlineData(0, "transport")]
+    [InlineData(0, "timeout")]
+    public async Task AmbiguousOrTransientResponsePreservesQueue(int status, string body)
+    {
+        var ct = CancellationToken.None;
+        var sent = 0;
+        using var http = new HttpClient(new PassageHttpHandler(_ =>
+        {
+            sent++;
+            if (status != 0) return Task.FromResult(PassageResponse((HttpStatusCode)status, body));
+            return body == "timeout"
+                ? Task.FromException<HttpResponseMessage>(new TaskCanceledException("Synthetic timeout"))
+                : Task.FromException<HttpResponseMessage>(new HttpRequestException("Synthetic transport failure"));
+        }));
+        var dependencies = CreateDependencies(new AvelriAccessApiClient(http));
+        dependencies.PassageStore.GetPendingAsync(100, ct).Returns([CreatePassage(), CreatePassage()]);
+        dependencies.SessionService.GetTokenAsync(dependencies.Credentials, ct).Returns("synthetic-agent");
+
+        Assert.Equal(0, await dependencies.Service.SyncPendingAsync(ct));
+        Assert.Equal(1, sent);
+        await dependencies.PassageStore.DidNotReceiveWithAnyArgs().MarkOfflineRejectedAsync(default, default, default);
+        await dependencies.PassageStore.DidNotReceiveWithAnyArgs().MarkSyncedAsync(default, default, default);
+    }
+
+    [Fact]
+    public async Task TerminalPersistenceFailureStopsBeforeNextPassage()
+    {
+        var first = CreatePassage();
+        var ct = CancellationToken.None;
+        var sent = 0;
+        using var http = new HttpClient(new PassageHttpHandler(_ =>
+        {
+            sent++;
+            return Task.FromResult(PassageResponse(HttpStatusCode.Conflict, TerminalBody));
+        }));
+        var dependencies = CreateDependencies(new AvelriAccessApiClient(http));
+        dependencies.PassageStore.GetPendingAsync(100, ct).Returns([first, CreatePassage()]);
+        dependencies.SessionService.GetTokenAsync(dependencies.Credentials, ct).Returns("synthetic-agent");
+        dependencies.PassageStore.MarkOfflineRejectedAsync(first.RequestId, Arg.Any<DateTime>(), ct)
+            .Returns(Task.FromException(new InvalidOperationException("Synthetic SQLite write failure")));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => dependencies.Service.SyncPendingAsync(ct));
+        Assert.Equal(1, sent);
+        await dependencies.PassageStore.DidNotReceiveWithAnyArgs().MarkSyncedAsync(default, default, default);
+    }
+
+    private const string TerminalBody = "{\"code\":\"OFFLINE_PASSAGE_NOT_ELIGIBLE\"}";
+
+    private static HttpResponseMessage PassageResponse(HttpStatusCode status, string body = "{}") =>
+        new(status) { Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json") };
+
+    private sealed class PassageHttpHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            send(request);
+    }
+
     private static PendingPhysicalPassage
         CreatePassage()
     {
@@ -255,13 +357,13 @@ public class PhysicalPassageSyncServiceTests
     }
 
     private static Dependencies
-        CreateDependencies()
+        CreateDependencies(IAvelriAccessApiClient? client = null)
     {
         var credentialStore =
             Substitute.For<IAgentCredentialStore>();
 
         var apiClient =
-            Substitute.For<IAvelriAccessApiClient>();
+            client ?? Substitute.For<IAvelriAccessApiClient>();
 
         var sessionService =
             Substitute.For<IAgentSessionService>();

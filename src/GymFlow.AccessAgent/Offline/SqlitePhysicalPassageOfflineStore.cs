@@ -1,4 +1,5 @@
 using System.Globalization;
+using GymFlow.AccessAgent.Api;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Options;
 
@@ -80,7 +81,7 @@ public sealed class SqlitePhysicalPassageOfflineStore :
             await command.ExecuteNonQueryAsync(
                 cancellationToken);
 
-            await EnsureDeviceKeyColumnAsync(connection, cancellationToken);
+            await EnsurePassageColumnsAsync(connection, cancellationToken);
 
             _initialized = true;
         }
@@ -178,6 +179,7 @@ public sealed class SqlitePhysicalPassageOfflineStore :
                 DeviceKey
             FROM PendingPhysicalPassages
             WHERE SyncedAt IS NULL
+              AND TerminalAt IS NULL
               AND length(trim(DeviceKey)) > 0
             ORDER BY CreatedAt
             LIMIT $limit;
@@ -232,7 +234,7 @@ public sealed class SqlitePhysicalPassageOfflineStore :
             """
             SELECT COUNT(*)
             FROM PendingPhysicalPassages
-            WHERE SyncedAt IS NULL;
+            WHERE SyncedAt IS NULL AND TerminalAt IS NULL;
             """;
 
         var result =
@@ -263,7 +265,7 @@ public sealed class SqlitePhysicalPassageOfflineStore :
             """
             UPDATE PendingPhysicalPassages
             SET SyncedAt = $syncedAt
-            WHERE RequestId = $requestId;
+            WHERE RequestId = $requestId AND SyncedAt IS NULL AND TerminalAt IS NULL;
             """;
 
         command.Parameters.AddWithValue(
@@ -277,6 +279,25 @@ public sealed class SqlitePhysicalPassageOfflineStore :
 
         await command.ExecuteNonQueryAsync(
             cancellationToken);
+    }
+
+    public async Task MarkOfflineRejectedAsync(Guid requestId, DateTime terminalAt, CancellationToken cancellationToken)
+    {
+        await InitializeAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            UPDATE PendingPhysicalPassages
+            SET TerminalAt = COALESCE(TerminalAt, $terminalAt),
+                TerminalReason = COALESCE(TerminalReason, $terminalReason)
+            WHERE RequestId = $requestId AND SyncedAt IS NULL;
+            """;
+        command.Parameters.AddWithValue("$requestId", requestId.ToString());
+        command.Parameters.AddWithValue("$terminalAt", ToDatabaseDateTime(terminalAt));
+        command.Parameters.AddWithValue("$terminalReason", OfflinePhysicalPassageRejectedException.ErrorCode);
+
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new InvalidOperationException("Não foi possível registrar o desfecho terminal da passagem.");
     }
 
     private async Task<SqliteConnection>
@@ -304,24 +325,33 @@ public sealed class SqlitePhysicalPassageOfflineStore :
         return connection;
     }
 
-    private static async Task EnsureDeviceKeyColumnAsync(
-        SqliteConnection connection,
-        CancellationToken cancellationToken)
+    private static async Task EnsurePassageColumnsAsync(SqliteConnection connection, CancellationToken token)
     {
+        using var transaction = connection.BeginTransaction(deferred: false);
         await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = "PRAGMA table_info(PendingPhysicalPassages);";
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        var found = false;
-        while (await reader.ReadAsync(cancellationToken))
-            found |= string.Equals(reader.GetString(1), "DeviceKey", StringComparison.OrdinalIgnoreCase);
-        await reader.DisposeAsync();
+        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await using (var reader = await command.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token))
+                columns.Add(reader.GetString(1));
 
-        if (found)
-            return;
-
-        await using var alter = connection.CreateCommand();
-        alter.CommandText = "ALTER TABLE PendingPhysicalPassages ADD COLUMN DeviceKey TEXT NOT NULL DEFAULT '';";
-        await alter.ExecuteNonQueryAsync(cancellationToken);
+        if (!columns.Contains("DeviceKey"))
+        {
+            command.CommandText = "ALTER TABLE PendingPhysicalPassages ADD COLUMN DeviceKey TEXT NOT NULL DEFAULT '';";
+            await command.ExecuteNonQueryAsync(token);
+        }
+        if (!columns.Contains("TerminalAt"))
+        {
+            command.CommandText = "ALTER TABLE PendingPhysicalPassages ADD COLUMN TerminalAt TEXT NULL;";
+            await command.ExecuteNonQueryAsync(token);
+        }
+        if (!columns.Contains("TerminalReason"))
+        {
+            command.CommandText = "ALTER TABLE PendingPhysicalPassages ADD COLUMN TerminalReason TEXT NULL;";
+            await command.ExecuteNonQueryAsync(token);
+        }
+        await transaction.CommitAsync(token);
     }
 
     private static string ToDatabaseDateTime(

@@ -176,6 +176,8 @@ public class CheckInService
 
         // Offline decisions are client supplied and cannot be attested by the
         // server. Keep them for history, but never derive presence from them.
+        if (accessEvent.Source is PhysicalAccessDecisionSource.OfflineCache or PhysicalAccessDecisionSource.OfflineFailClosed)
+            throw new OfflinePhysicalPassageNotEligibleException();
         if (accessEvent.Source != PhysicalAccessDecisionSource.Online)
             throw new PhysicalAccessOriginConflictException();
 

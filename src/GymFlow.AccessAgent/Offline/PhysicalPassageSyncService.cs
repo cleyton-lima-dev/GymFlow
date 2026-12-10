@@ -97,69 +97,34 @@ public sealed class PhysicalPassageSyncService :
 
             try
             {
-                await SendAsync(
-                    credentials,
-                    token,
-                    passage,
-                    cancellationToken);
-            }
-            catch (HttpRequestException ex)
-                when (ex.StatusCode ==
-                    HttpStatusCode.Unauthorized)
-            {
-                _sessionService
-                    .InvalidateToken();
-
-                token =
-                    await _sessionService
-                        .GetTokenAsync(
-                            credentials,
-                            cancellationToken);
-
-                if (token is null)
-                {
-                    RecordFailure(
-                        "PhysicalPassageSync.AuthenticationUnavailable");
-
-                    break;
-                }
-
                 try
                 {
-                    await SendAsync(
-                        credentials,
-                        token,
-                        passage,
-                        cancellationToken);
+                    await SendAsync(credentials, token, passage, cancellationToken);
                 }
-                catch (HttpRequestException retryException)
-                    when (retryException.StatusCode ==
-                        HttpStatusCode.Unauthorized)
+                catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
                 {
-                    _sessionService
-                        .InvalidateToken();
+                    _sessionService.InvalidateToken();
+                    var refreshedToken = await _sessionService.GetTokenAsync(credentials, cancellationToken);
+                    if (refreshedToken is null)
+                    {
+                        RecordFailure("PhysicalPassageSync.AuthenticationUnavailable");
+                        break;
+                    }
 
-                    RecordFailure(
-                        "PhysicalPassageSync.Unauthorized");
-
-                    break;
+                    token = refreshedToken;
+                    await SendAsync(credentials, token, passage, cancellationToken);
                 }
-                catch (HttpRequestException retryException)
-                    when (retryException.StatusCode ==
-                        HttpStatusCode.NotFound)
-                {
-                    RecordFailure(
-                        "PhysicalPassageSync.AccessEventNotAvailable");
-
-                    break;
-                }
-                catch (HttpRequestException)
-                {
-                    RecordFailure(
-                        "PhysicalPassageSync.ApiUnavailable");
-
-                    break;
-                }
+            }
+            catch (OfflinePhysicalPassageRejectedException)
+            {
+                await _passageStore.MarkOfflineRejectedAsync(passage.RequestId, DateTime.UtcNow, cancellationToken);
+                continue;
+            }
+            catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
+            {
+                _sessionService.InvalidateToken();
+                RecordFailure("PhysicalPassageSync.Unauthorized");
+                break;
             }
             catch (HttpRequestException ex)
                 when (ex.StatusCode ==
