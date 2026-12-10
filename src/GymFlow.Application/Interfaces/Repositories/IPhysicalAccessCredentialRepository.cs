@@ -5,6 +5,10 @@ namespace GymFlow.Application.Interfaces.Repositories;
 
 public interface IPhysicalAccessCredentialRepository
 {
+    Task<bool> IsActiveAdminAsync(Guid gymId, Guid actorUserId);
+
+    Task<List<CredentialWithRevision>> GetByStudentWithRevisionAsync(Guid studentId, Guid gymId);
+
     Task<Student?> LockStudentNowaitAsync(Guid studentId, Guid gymId);
 
     Task<Guid?> GetStudentIdForCredentialAsync(Guid credentialId, Guid gymId);
@@ -27,3 +31,5 @@ public interface IPhysicalAccessCredentialRepository
 
     Task UpdateAsync(PhysicalAccessCredential credential);
 }
+
+public sealed record CredentialWithRevision(PhysicalAccessCredential Credential, long Revision, bool IsSuperseded);

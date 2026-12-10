@@ -1,5 +1,6 @@
 ﻿using GymFlow.Application.DTOs.PhysicalAccess;
 using GymFlow.Application.Interfaces.Repositories;
+using GymFlow.Application.Exceptions;
 using GymFlow.Application.Interfaces.Persistence;
 using GymFlow.Application.Interfaces.Security;
 using GymFlow.Application.Validation;
@@ -10,7 +11,7 @@ using System.Globalization;
 
 namespace GymFlow.Application.Services;
 
-public class PhysicalAccessCredentialService
+public partial class PhysicalAccessCredentialService
 {
     private readonly IPhysicalAccessCredentialRepository
         _credentialRepository;
@@ -210,12 +211,21 @@ public class PhysicalAccessCredentialService
 
         var credentials =
             await _credentialRepository
-                .GetByStudentAsync(
+                .GetByStudentWithRevisionAsync(
                     studentId,
                     gymId);
 
         return credentials
-            .Select(ToResponse)
+            .Select(row =>
+            {
+                var response = ToResponse(row.Credential);
+                if (row.Credential.Type == PhysicalAccessCredentialType.BiometricExternalId)
+                {
+                    response.Revision = row.Revision;
+                    response.IsSuperseded = row.IsSuperseded;
+                }
+                return response;
+            })
             .ToList();
     }
 
@@ -243,6 +253,9 @@ public class PhysicalAccessCredentialService
             if (credential is null || credential.StudentId != student.Id)
                 return;
             found = true;
+            if (isActive && credential.Type == PhysicalAccessCredentialType.BiometricExternalId &&
+                await _auditRepository.IsSupersededAsync(gymId, credential.Id))
+                throw new BiometricReplacementConflictException("CREDENTIAL_SUPERSEDED");
             if (credential.IsActive == isActive)
                 return;
             var previousState = State(credential.IsActive);

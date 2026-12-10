@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:avelri_gestao/core/network/api_exception.dart';
@@ -35,6 +36,9 @@ class StudentDetailsViewModel extends ChangeNotifier {
 
   final List<StudentFinancialHistoryItem> _financialHistory = [];
   final List<PhysicalAccessCredential> _physicalAccessCredentials = [];
+  final _replacementAttempts = <String, ({
+    int? revision, bool active, String reference, String reason, String operationId
+  })>{};
 
   PhysicalAccessOverride? _physicalAccessOverride;
   bool _isPhysicalAccessLoading = false;
@@ -395,6 +399,68 @@ class StudentDetailsViewModel extends ChangeNotifier {
     }
   }
 
+  Future<String?> replaceBiometricCredential(
+    PhysicalAccessCredential source, String reference, String reason,
+  ) async {
+    if (_isPhysicalAccessLoading || !source.canReplace) return 'RETRY';
+    final previous = _replacementAttempts[source.id];
+    final operationId = previous != null &&
+            previous.revision == source.revision && previous.active == source.isActive &&
+            previous.reference == reference && previous.reason == reason
+        ? previous.operationId
+        : _newReplacementOperationId();
+    _replacementAttempts[source.id] = (
+      revision: source.revision, active: source.isActive, reference: reference,
+      reason: reason, operationId: operationId,
+    );
+    _isPhysicalAccessLoading = true;
+    notifyListeners();
+    var refresh = false;
+    try {
+      await _studentsService.replaceBiometricCredential(
+        studentId: _studentId, source: source, reference: reference,
+        operationId: operationId, reason: reason,
+      );
+      _replacementAttempts.remove(source.id);
+      refresh = true;
+      return null;
+    } on ApiException catch (error) {
+      final code = _physicalAccessErrorCode(error);
+      refresh = code == 'STALE_CREDENTIAL' || code == 'CREDENTIAL_SUPERSEDED';
+      if (refresh) _replacementAttempts.remove(source.id);
+      return code ?? 'RETRY';
+    } catch (_) {
+      return 'RETRY';
+    } finally {
+      _isPhysicalAccessLoading = false;
+      if (refresh) {
+        _physicalAccessCredentials.removeWhere((item) => item.id == source.id);
+        await loadPhysicalAccess();
+      } else {
+        notifyListeners();
+      }
+    }
+  }
+
+  static String? _physicalAccessErrorCode(ApiException error) {
+    try {
+      final body = jsonDecode(error.message);
+      return body is Map ? body['code'] as String? : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String _newReplacementOperationId() {
+    final random = Random.secure();
+    final bytes = List.generate(16, (_) => random.nextInt(256));
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    final hex = bytes.map((value) => value.toRadixString(16).padLeft(2, '0')).join();
+    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-'
+        '${hex.substring(16, 20)}-${hex.substring(20)}';
+  }
+
   Future<bool> updatePhysicalAccessCredentialStatus({
     required String credentialId,
     required bool isActive,
@@ -407,6 +473,7 @@ class StudentDetailsViewModel extends ChangeNotifier {
     _physicalAccessErrorMessage = null;
     notifyListeners();
 
+    var reload = false;
     try {
       await _studentsService.updatePhysicalAccessCredentialStatus(
         credentialId: credentialId,
@@ -419,6 +486,7 @@ class StudentDetailsViewModel extends ChangeNotifier {
 
       if (index >= 0) {
         final current = _physicalAccessCredentials[index];
+        reload = current.type == 3;
 
         _physicalAccessCredentials[index] = PhysicalAccessCredential(
           id: current.id,
@@ -429,11 +497,16 @@ class StudentDetailsViewModel extends ChangeNotifier {
           isActive: isActive,
           createdAt: current.createdAt,
           updatedAt: DateTime.now().toUtc(),
+          isSuperseded: current.isSuperseded,
         );
       }
 
       return true;
-    } on ApiException catch (_) {
+    } on ApiException catch (error) {
+      if (_physicalAccessErrorCode(error) == 'CREDENTIAL_SUPERSEDED') {
+        _physicalAccessCredentials.removeWhere((item) => item.id == credentialId);
+        reload = true;
+      }
       _physicalAccessErrorMessage =
           'Não foi possível alterar o status da credencial.';
       return false;
@@ -449,7 +522,11 @@ class StudentDetailsViewModel extends ChangeNotifier {
       return false;
     } finally {
       _isPhysicalAccessLoading = false;
-      notifyListeners();
+      if (reload) {
+        await loadPhysicalAccess();
+      } else {
+        notifyListeners();
+      }
     }
   }
 

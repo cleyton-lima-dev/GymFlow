@@ -219,6 +219,32 @@ class StudentsService {
     );
   }
 
+  Future<void> replaceBiometricCredential({
+    required String studentId,
+    required PhysicalAccessCredential source,
+    required String reference,
+    required String operationId,
+    required String reason,
+  }) async {
+    final response = await _apiClient.post(
+      'api/physical-access/credentials/student/$studentId/biometric-replacements',
+      body: {
+        'sourceCredentialId': source.id,
+        'replacementExternalIdentifier': reference,
+        'expectedRevision': source.revision,
+        'expectedIsActive': source.isActive,
+        'operationId': operationId,
+        'reason': reason,
+      },
+    );
+    if (response is! Map ||
+        response['operationId'] != operationId ||
+        response['sourceCredentialId'] != source.id ||
+        response['replacementCredentialId'] is! String) {
+      throw const FormatException('Recibo de substituição inválido.');
+    }
+  }
+
   Future<(PhysicalAccessCredential, String)> issuePhysicalAccessPin(
     String studentId,
   ) async {

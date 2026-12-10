@@ -30,13 +30,13 @@ public class PhysicalAccessPinTests
         var credentials = Substitute.For<IPhysicalAccessCredentialRepository>();
         students.GetByIdAndGymIdAsync(studentId, gymId)
             .Returns(new Student { Id = studentId, GymId = gymId, IsActive = true });
-        credentials.GetByStudentAsync(studentId, gymId).Returns(
-            [new PhysicalAccessCredential
+        credentials.GetByStudentWithRevisionAsync(studentId, gymId).Returns(
+            [new CredentialWithRevision(new PhysicalAccessCredential
             {
                 Id = Guid.NewGuid(), GymId = gymId, StudentId = studentId,
                 Type = PhysicalAccessCredentialType.PinExternalId,
                 ProviderKey = "toletus-litenet2", ExternalIdentifier = "1234"
-            }]);
+            }, 0, false)]);
         var service = Service(credentials, students, Substitute.For<IPhysicalAccessPinProtector>());
 
         var created = await service.CreateAsync(gymId,

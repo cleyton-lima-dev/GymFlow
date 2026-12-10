@@ -16,6 +16,7 @@ import 'package:avelri_gestao/features/access_control/presentation/access_provid
 import 'package:avelri_gestao/features/students/presentation/student_details_view_model.dart';
 import 'package:avelri_gestao/features/students/presentation/student_financial_history_section.dart';
 import 'package:avelri_gestao/features/students/presentation/student_physical_access_section.dart';
+import 'package:avelri_gestao/features/students/presentation/biometric_replacement_dialog.dart';
 import 'package:avelri_gestao/features/students/presentation/student_invite_share_links.dart';
 import 'package:avelri_gestao/features/students/presentation/student_access_recovery_action.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -670,6 +671,25 @@ class _StudentDetailsView extends StatelessWidget {
 
               onRefresh: viewModel.loadPhysicalAccess,
 
+              onReplaceCredential: student.isActive && student.archivedAt == null
+                  ? (credential) async {
+                      final result = await showDialog<String>(
+                        context: context,
+                        barrierDismissible: false,
+                        builder: (_) => BiometricReplacementDialog(
+                          source: credential,
+                          submit: (reference, reason) => viewModel
+                              .replaceBiometricCredential(credential, reference, reason),
+                        ),
+                      );
+                      if (!context.mounted || result == null) return;
+                      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                        content: Text(result == 'SUCCESS'
+                            ? 'Referência biométrica substituída.'
+                            : 'A credencial mudou. Revise a lista e confirme novamente.'),
+                      ));
+                    }
+                  : null,
               onAddCredential: () {
                 _showAddPhysicalAccessCredentialDialog(context, viewModel);
               },

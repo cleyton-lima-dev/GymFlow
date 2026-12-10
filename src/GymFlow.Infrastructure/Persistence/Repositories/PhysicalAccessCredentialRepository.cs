@@ -19,6 +19,24 @@ public class PhysicalAccessCredentialRepository
         _context = context;
     }
 
+    public Task<bool> IsActiveAdminAsync(Guid gymId, Guid actorUserId) =>
+        _context.Users.AnyAsync(user => user.Id == actorUserId && user.GymId == gymId &&
+            user.IsActive && user.Role == UserRole.Admin);
+
+    public Task<List<CredentialWithRevision>> GetByStudentWithRevisionAsync(Guid studentId, Guid gymId) =>
+        _context.PhysicalAccessCredentials.AsNoTracking()
+            .Where(credential => credential.StudentId == studentId && credential.GymId == gymId &&
+                credential.Student.GymId == gymId)
+            .OrderBy(credential => credential.ProviderKey).ThenBy(credential => credential.Type)
+            .Select(credential => new CredentialWithRevision(credential,
+                _context.PhysicalAccessCredentialAuditLogs.LongCount(audit =>
+                    audit.GymId == gymId && audit.CredentialId == credential.Id &&
+                    PhysicalAccessCredentialAuditRepository.RevisionActions.Contains(audit.Action)),
+                _context.PhysicalAccessCredentialAuditLogs.Any(audit =>
+                    audit.GymId == gymId && audit.CredentialId == credential.Id &&
+                    audit.Action == PhysicalAccessCredentialAuditAction.ReplaceBiometricSource)))
+            .ToListAsync();
+
     public async Task<Student?> LockStudentNowaitAsync(Guid studentId, Guid gymId)
     {
         if (_context.Database.CurrentTransaction is null)
