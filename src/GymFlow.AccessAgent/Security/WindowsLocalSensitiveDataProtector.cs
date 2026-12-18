@@ -1,4 +1,4 @@
-﻿using System.Security.Cryptography;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace GymFlow.AccessAgent.Security;
@@ -105,6 +105,16 @@ public sealed class WindowsLocalSensitiveDataProtector :
             hmac.ComputeHash(material);
 
         return Convert.ToBase64String(hash);
+    }
+
+    internal bool HasReadableExistingLookupKey()
+    {
+        if (!File.Exists(_keyPath))
+            return false;
+
+        var existingKey = ProtectedData.Unprotect(File.ReadAllBytes(_keyPath), KeyEntropy, DataProtectionScope.LocalMachine);
+        try { return existingKey.Length == 32; }
+        finally { CryptographicOperations.ZeroMemory(existingKey); }
     }
 
     private byte[] GetOrCreateLookupKey()
