@@ -9,6 +9,13 @@ using GymFlow.AccessAgent.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting.WindowsServices;
 
+if (args.Length > 0 && args[0] == UpgradeReadiness.Argument)
+{
+    if (args.Length == 2)
+        await UpgradeReadiness.RunServiceAsync(args[1]);
+    return;
+}
+
 if (OfflineEmergencyCommand.IsRequested(args))
 {
     Environment.ExitCode = await OfflineEmergencyCommand.RunAsync(args);
