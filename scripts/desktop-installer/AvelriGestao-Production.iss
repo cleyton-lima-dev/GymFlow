@@ -32,6 +32,16 @@
 #ifndef AccessAgentProvisionerScriptPath
   #error AccessAgentProvisionerScriptPath must point to the bundled service provisioner.
 #endif
+#ifndef AccessAgentTrustArchive
+  #error AccessAgentTrustArchive must point to the approved independent Ed25519 trust bundle.
+#endif
+#ifndef AccessAgentTrustSha256
+  #error AccessAgentTrustSha256 must pin the independent trust bundle.
+#endif
+#ifndef AccessAgentTrustBootstrap
+  #error AccessAgentTrustBootstrap must point to the elevated trust bootstrap.
+#endif
+#define AccessAgentTrustBootstrapSha256 GetSHA256OfFile(AccessAgentTrustBootstrap)
 #ifndef AccessAgentPairingScriptPath
   #error AccessAgentPairingScriptPath must point to the bundled Admin pairing action.
 #endif
@@ -95,6 +105,8 @@ Name: "desktopicon"; Description: "Criar atalho na Área de Trabalho"; GroupDesc
 [Files]
 Source: "{#VCRedistPath}"; DestName: "vc_redist.x64.exe"; Flags: dontcopy noencryption
 Source: "Install-VCRedistElevated.ps1"; Flags: dontcopy noencryption
+Source: "{#AccessAgentTrustArchive}"; DestName: "Avelri-AccessAgent-Trust.zip"; Flags: dontcopy noencryption
+Source: "{#AccessAgentTrustBootstrap}"; DestName: "Install-AccessAgentUpgradeTrust.ps1"; Flags: dontcopy noencryption
 Source: "{#AccessAgentPackagePath}"; DestName: "Avelri-AccessAgent.win-x64.zip"; Flags: dontcopy noencryption
 Source: "{#AccessAgentProvisionerScriptPath}"; DestName: "Provision-AccessAgentFromBundle.ps1"; Flags: dontcopy noencryption
 Source: "{#AccessAgentPairingScriptPath}"; DestDir: "{app}"; DestName: "Pair-AccessAgent.ps1"; Flags: ignoreversion
@@ -122,6 +134,7 @@ const
   AccessAgentServiceKey = 'SYSTEM\CurrentControlSet\Services\AvelriAccessAgent';
 
 #include "LicenseAcceptance.iss"
+#include "AccessAgentTrustElevation.iss"
 
 function InitializeSetup: Boolean;
 begin
@@ -176,7 +189,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   RedistPath, HelperPath, Parameters: String;
-  AgentArchivePath, AgentProvisionerPath: String;
+  AgentArchivePath, AgentProvisionerPath, TrustArchivePath, TrustBootstrapPath: String;
   ExitCode: Integer;
 begin
   Result := AvelriLegalPrepareToInstall;
@@ -231,6 +244,35 @@ begin
       Result := 'O Microsoft Visual C++ x64 não foi confirmado após a instalação. O Avelri Gestão não foi instalado.';
       Exit;
     end;
+  end;
+
+  try
+    ExtractTemporaryFile('Avelri-AccessAgent-Trust.zip');
+    ExtractTemporaryFile('Install-AccessAgentUpgradeTrust.ps1');
+    TrustArchivePath := ExpandConstant('{tmp}\Avelri-AccessAgent-Trust.zip');
+    TrustBootstrapPath := ExpandConstant('{tmp}\Install-AccessAgentUpgradeTrust.ps1');
+    if (CompareText(GetSHA256OfFile(TrustArchivePath), '{#AccessAgentTrustSha256}') <> 0) or
+       (CompareText(GetSHA256OfFile(TrustBootstrapPath), '{#AccessAgentTrustBootstrapSha256}') <> 0) then
+    begin
+      Result := 'Os insumos de confiança do AccessAgent falharam na verificação SHA-256.';
+      Exit;
+    end;
+  except
+    Result := 'Não foi possível verificar os insumos de confiança do AccessAgent.';
+    Exit;
+  end;
+  Parameters := AccessAgentTrustCommand(TrustBootstrapPath, TrustArchivePath,
+    '{#AccessAgentTrustBootstrapSha256}', '{#AccessAgentTrustSha256}');
+  if not ShellExec('runas', ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      Parameters, '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+  begin
+    Result := 'A autorização administrativa para provisionar a confiança do AccessAgent foi cancelada.';
+    Exit;
+  end;
+  if ExitCode <> 0 then
+  begin
+    Result := 'O bootstrap de confiança do AccessAgent falhou (código ' + IntToStr(ExitCode) + ').';
+    Exit;
   end;
 
   if IsAccessAgentServiceRegistered then

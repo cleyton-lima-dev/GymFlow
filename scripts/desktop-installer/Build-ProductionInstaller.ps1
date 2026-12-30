@@ -18,6 +18,12 @@ param(
     [ValidatePattern('^[0-9A-Fa-f]{64}$')]
     [string]$ExpectedAccessAgentPackageSha256,
 
+    [Parameter(Mandatory = $true)]
+    [string]$AccessAgentTrustArchive,
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern('^[0-9A-Fa-f]{64}$')]
+    [string]$ExpectedAccessAgentTrustSha256,
+
     [switch]$MicrosoftRedistributionRightsConfirmed,
     [string]$DistributionLegalApprovalPath = (Join-Path $PSScriptRoot '..\..\docs\distribution\legal-approval.DRAFT.json')
 )
@@ -30,6 +36,10 @@ $distributionLegal = Get-AvelriApprovedDistributionLegalInputs -ApprovalPath $Di
 if ($distributionLegal.NoticesSourceCommit -cne $SourceCommit) {
     throw 'The third-party notice inventory must correspond to the selected SourceCommit.'
 }
+$AccessAgentTrustArchive = (Get-Item -LiteralPath $AccessAgentTrustArchive).FullName
+$trustHash = (Get-FileHash -LiteralPath $AccessAgentTrustArchive -Algorithm SHA256).Hash
+if ($trustHash -ine $ExpectedAccessAgentTrustSha256) { throw 'The independent AccessAgent trust bundle SHA-256 differs.' }
+$trustBootstrap = (Resolve-Path (Join-Path $PSScriptRoot '../access-agent/Install-AccessAgentUpgradeTrust.ps1')).Path
 $node = (Get-Command node -CommandType Application | Select-Object -First 1).Source
 $desktopNoticesVerifier = Join-Path $PSScriptRoot 'Export-DesktopDistributionNotices.mjs'
 Import-Module (Join-Path $PSScriptRoot 'ProductionToolchain.psm1') -Force
@@ -308,6 +318,25 @@ foreach ($defineName in @(
         throw ('The selected source commit does not consume signed-updater define ' + $defineName + '.')
     }
 }
+# The bootstrap verifier keeps Desktop signing out of the AccessAgent trust policy.
+$trustZip = [IO.Compression.ZipFile]::OpenRead($AccessAgentTrustArchive)
+try {
+    $desktopKeyEntries = @($trustZip.Entries | Where-Object FullName -ieq 'desktop-key.pub')
+    if ($desktopKeyEntries.Count -ne 1 -or $desktopKeyEntries[0].Length -ne 32) {
+        throw 'The AccessAgent trust bundle lacks an unambiguous Desktop role exclusion.'
+    }
+    $keyStream = $desktopKeyEntries[0].Open()
+    $keyBytes = [IO.MemoryStream]::new()
+    try {
+        $keyStream.CopyTo($keyBytes)
+        if ([Convert]::ToBase64String($keyBytes.ToArray()) -cne $updatePublicKeyBase64) {
+            throw 'The AccessAgent trust bundle does not exclude the current Desktop signing key.'
+        }
+    }
+    finally { $keyStream.Dispose(); $keyBytes.Dispose() }
+}
+finally { $trustZip.Dispose() }
+
 $flutterDartDefines = @(
     '--dart-define=APP_ENV=production'
     ('--dart-define=API_BASE_URL=' + $expectedApiBaseUrl)
@@ -565,6 +594,9 @@ try {
         'AccessAgentPackageRuntime=win-x64 self-contained'
         ('AccessAgentPackageBytes=' + $accessAgentPackageBytes)
         ('AccessAgentPackageSHA256=' + $accessAgentPackageHash)
+        ('AccessAgentTrustArchiveSHA256=' + $trustHash)
+        ('AccessAgentTrustElevationSHA256=' + (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'AccessAgentTrustElevation.iss') -Algorithm SHA256).Hash)
+        ('AccessAgentTrustBootstrapSHA256=' + (Get-FileHash -LiteralPath $trustBootstrap -Algorithm SHA256).Hash)
         ('AccessAgentProvisionerSHA256=' + (Get-FileHash -LiteralPath $accessAgentProvisioner -Algorithm SHA256).Hash)
         ('AccessAgentPairingActionSHA256=' + (Get-FileHash -LiteralPath $accessAgentPairingAction -Algorithm SHA256).Hash)
         'AccessAgentExistingService=preserved without update or restart'
@@ -583,6 +615,9 @@ try {
         ('/DBuildNumber=' + $buildNumber) `
         ('/DCommitShort=' + $commitShort) `
         ('/DVCRedistPath=' + $VCRedistPath) `
+        ('/DAccessAgentTrustArchive="' + $AccessAgentTrustArchive + '"') `
+        ('/DAccessAgentTrustSha256="' + $trustHash + '"') `
+        ('/DAccessAgentTrustBootstrap="' + $trustBootstrap + '"') `
         ('/DAccessAgentPackagePath="' + $AccessAgentPackagePath + '"') `
         ('/DAccessAgentPackageSha256="' + $accessAgentPackageHash + '"') `
         ('/DAccessAgentProvisionerScriptPath="' + $accessAgentProvisioner + '"') `

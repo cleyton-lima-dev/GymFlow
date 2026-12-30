@@ -1,10 +1,11 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Upgrade')]
 param(
-    [Parameter(Mandatory)][string]$PackagePath,
-    [Parameter(Mandatory)][string]$ApprovalPath,
-    [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedPreviousExecutableSha256,
-    [switch]$RestorePrevious,
-    [switch]$ApiCompatibilityConfirmed
+    [Parameter(Mandatory, ParameterSetName='Upgrade')][string]$PackagePath,
+    [Parameter(Mandatory, ParameterSetName='Upgrade')][string]$ApprovalPath,
+    [Parameter(Mandatory, ParameterSetName='Upgrade')][string]$ApprovalSignaturePath,
+    [Parameter(Mandatory, ParameterSetName='Policy')][string]$PolicyPath,
+    [Parameter(ParameterSetName='Upgrade')][switch]$RestorePrevious,
+    [Parameter(ParameterSetName='Upgrade')][switch]$ApiCompatibilityConfirmed
 )
 
 Set-StrictMode -Version Latest
@@ -21,7 +22,8 @@ $root = Join-Path $parent '.AccessAgentUpgrade'
 $journal = Join-Path $root 'upgrade.json'
 $dataDirectory = Join-Path $env:ProgramData 'Avelri\AccessAgent'
 $registry = "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName"
-$trustRegistry = 'HKLM:\SOFTWARE\Avelri\AccessAgent'
+Import-Module (Join-Path $PSScriptRoot 'AccessAgentUpgradeTrust.psm1') -Force
+$trust = Get-AvelriUpgradeTrustDirectory
 
 function Assert-RegularPath([string]$Path) {
     for ($candidate = $Path; $candidate; $candidate = Split-Path -Parent $candidate) {
@@ -33,38 +35,6 @@ function Assert-RegularPath([string]$Path) {
 }
 
 function Get-Sha([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
-
-function Read-ApprovedRelease {
-    $path = (Get-Item -LiteralPath $ApprovalPath).FullName
-    if ([IO.Path]::GetExtension($path) -ine '.psd1') { throw 'Use a signed PowerShell data file for the release approval.' }
-    $pin = Get-ItemPropertyValue -LiteralPath $trustRegistry -Name 'UpgradeSignerCertificateSha256'
-    if ($pin -cnotmatch '^[0-9A-F]{64}$') { throw 'An approved release signer must be pinned on this machine.' }
-    $file = [IO.File]::Open($path, 'Open', 'Read', 'Read')
-    try {
-        $signature = Get-AuthenticodeSignature -LiteralPath $path
-        if ($signature.Status -ne 'Valid' -or !$signature.SignerCertificate) {
-            throw 'The release approval has no valid Authenticode signature.'
-        }
-        $sha = [Security.Cryptography.SHA256]::Create()
-        try { $certificateHash = [BitConverter]::ToString($sha.ComputeHash($signature.SignerCertificate.RawData)).Replace('-', '') }
-        finally { $sha.Dispose() }
-        if ($certificateHash -cne $pin) { throw 'The release approval signer differs from the machine pin.' }
-        $release = Import-PowerShellDataFile -LiteralPath $path
-        if ($release.Count -ne 5 -or $release.Product -cne 'Avelri.AccessAgent.Upgrade.v1' -or
-            $release.Sequence -isnot [int] -or $release.Sequence -lt 1 -or
-            $release.PackageSha256 -cnotmatch '^[0-9A-F]{64}$' -or
-            $release.SourceCommit -cnotmatch '^[0-9a-f]{40}$' -or
-            $release.SourceTree -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid signed release approval metadata.' }
-        return $release
-    }
-    finally { $file.Dispose() }
-}
-
-$approvedRelease = Read-ApprovedRelease
-$ExpectedPackageSha256 = $approvedRelease.PackageSha256
-$SourceCommit = $approvedRelease.SourceCommit
-$SourceTree = $approvedRelease.SourceTree
-$ReleaseSequence = $approvedRelease.Sequence
 
 function Set-Phase([string]$Phase) {
     $state.Phase = $Phase
@@ -273,17 +243,48 @@ if (!(Test-Path -LiteralPath $root -PathType Container)) {
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
             [Security.Principal.SecurityIdentifier]::new($sid), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
     }
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
     # The parent is the protected Program Files installation root.
     [void][IO.Directory]::CreateDirectory($root)
     Set-Acl -LiteralPath $root -AclObject $acl
 }
 
+$journalAcl = Get-Acl -LiteralPath $root
+$journalOwners = @('S-1-5-18','S-1-5-32-544',$identity.User.Value)
+if (!$journalAcl.AreAccessRulesProtected -or $journalAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $journalOwners -or
+    @($journalAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object {
+        $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin @('S-1-5-18','S-1-5-32-544')
+    }).Count) {
+    throw 'The upgrade journal directory does not have its protected ACL.'
+}
+
 foreach ($path in @($journal, $dataDirectory, (Join-Path $root 'upgrade.lock'))) { Assert-RegularPath $path }
 $lock = [IO.File]::Open((Join-Path $root 'upgrade.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 try {
+    if ($PSCmdlet.ParameterSetName -eq 'Policy') {
+        $null = Invoke-AvelriUpgradeVerifier $trust @('update-policy', (Get-Item -LiteralPath $PolicyPath).FullName)
+        'ACCESS_AGENT_TRUST_POLICY=ACCEPTED'
+        return
+    }
+    $approvedRelease = Invoke-AvelriUpgradeVerifier $trust @('approve',
+        (Get-Item -LiteralPath $ApprovalPath).FullName, (Get-Item -LiteralPath $ApprovalSignaturePath).FullName) | ConvertFrom-Json
+    $ExpectedPackageSha256 = $approvedRelease.PackageSha256
+    $SourceCommit = $approvedRelease.SourceCommit
+    $SourceTree = $approvedRelease.SourceTree
+    $ReleaseSequence = $approvedRelease.Sequence
+
     $svc = Get-AgentService
     $expectedPath = Join-Path $active $exeName
     $previousJournal = if ([IO.File]::Exists($journal)) { Get-Content -Raw -LiteralPath $journal | ConvertFrom-Json }
+    if ($previousJournal -and $previousJournal.PSObject.Properties['PolicyVersion'] -and
+        $approvedRelease.PolicyVersion -lt $previousJournal.PolicyVersion) {
+        throw 'The installed policy predates the upgrade journal.'
+    }
+    if ($previousJournal -and !$previousJournal.PSObject.Properties['PolicyVersion'] -and
+        $previousJournal.Phase -notin @('Completed','Restored')) {
+        throw 'Complete or recover the existing v5 operation before migrating release approval.'
+    }
+    $precedingInstall = $previousJournal
     $normalImagePath = '"' + $expectedPath + '"'
     $recordedProbePath = if ($previousJournal -and $previousJournal.PSObject.Properties['ProbeNonce'] -and
         $previousJournal.ProbeNonce -cmatch '^[0-9a-f]{32}$') {
@@ -324,25 +325,36 @@ try {
         $state = $previousJournal
         if (!$state.PSObject.Properties['Sequence'] -or $state.Sequence -ne $ReleaseSequence -or
             $state.SourceCommit -cne $SourceCommit -or $state.SourceTree -cne $SourceTree -or
-            $state.PackageHash -ine $ExpectedPackageSha256 -or $state.PreviousHash -ine $ExpectedPreviousExecutableSha256 -or
+            $state.PackageHash -ine $ExpectedPackageSha256 -or
             $state.StageName -cnotmatch '^\.AccessAgentUpgrade-stage-[0-9a-f]{32}$') { throw 'Upgrade journal or requested package differs.' }
+        if ($state.PSObject.Properties['PolicyVersion']) { $state.PolicyVersion = $approvedRelease.PolicyVersion }
         $stage = Join-Path $parent $state.StageName
         Assert-RegularPath $stage
     }
     else {
         if ($RestorePrevious) { throw 'No upgrade has been prepared.' }
         if ($svc.State -notin @('Running', 'Stopped') -or $settings.Start -notin @(2, 3, 4) -or
-            ($svc.State -eq 'Running' -and $settings.Start -eq 4) -or
-            (Get-Sha $expectedPath) -ine $ExpectedPreviousExecutableSha256) {
+            ($svc.State -eq 'Running' -and $settings.Start -eq 4)) {
             throw 'Unexpected previous binary, startup state, or retained directory.'
         }
         if ($svc.State -eq 'Running' -and !$ApiCompatibilityConfirmed) {
             throw 'Confirm API compatibility before an upgrade that will resume the running service.'
         }
+        $before = @(Get-FileInventory $active)
+        $installedHash = Get-AvelriBinaryInventoryHash $before
+        if ($precedingInstall -and $precedingInstall.PSObject.Properties['PolicyVersion']) {
+            $known = if ($precedingInstall.Phase -eq 'Completed') { $precedingInstall.Next } else { $precedingInstall.Previous }
+            if ($installedHash -cne (Get-AvelriBinaryInventoryHash $known)) {
+                throw 'The installed binary inventory differs from the previous operation.'
+            }
+        }
+        elseif ($approvedRelease.Baselines -cnotcontains $installedHash) {
+            throw 'The installed binary inventory is absent from the signed transition baseline.'
+        }
+
         $stageName = '.AccessAgentUpgrade-stage-' + [guid]::NewGuid().ToString('N')
         $stage = Join-Path $parent $stageName
         New-VerifiedStage $stage
-        $before = @(Get-FileInventory $active)
         if ($before.Path -notcontains 'appsettings.json') { throw 'Installed appsettings.json is missing.' }
         if (@($before | Where-Object { $_.Path -like '*\appsettings*.json' -or $_.Path -like 'appsettings.Development.json' }).Count) {
             throw 'Unexpected installed configuration layout.'
@@ -359,7 +371,8 @@ try {
         Copy-AclIfDifferent $active $stage
         $state = [pscustomobject]@{
             Phase = ''; SourceCommit = $SourceCommit; SourceTree = $SourceTree; PackageHash = $ExpectedPackageSha256
-            PreviousHash = $ExpectedPreviousExecutableSha256; StageName = $stageName; Start = $settings.Start
+            PreviousHash = Get-Sha $expectedPath; StageName = $stageName; Start = $settings.Start
+            PolicyVersion = $approvedRelease.PolicyVersion
             Sequence = $ReleaseSequence; ProbeNonce = ''; OriginalImagePath = $svc.PathName
             Delayed = $settings.PSObject.Properties['DelayedAutoStart'] -and $settings.DelayedAutoStart -eq 1
             WasRunning = $svc.State -eq 'Running'; DirectoryAcl = (Get-Acl -LiteralPath $active).Sddl
